@@ -318,6 +318,17 @@ export function GalleryNav({
                 ) : <div className="gal-job__bar" aria-hidden="true" />
               ) : null}
               <div className="gal-job__text">{jobProgressText(job)}</div>
+              {job.progress.gpuTemperatureC !== undefined && isActiveJob(job) ? (
+                <div className="gal-job__text">
+                  GPU {job.progress.gpuTemperatureC} °C · {job.progress.gpuTemperatureLimitC} °C 暂停
+                </div>
+              ) : null}
+              {job.status === "running" && job.progress.coolingDown ? (
+                <div className="gal-job__text" role="status">批间冷却中</div>
+              ) : null}
+              {job.status === "paused" && job.progress.taggingPauseReason ? (
+                <div className="gal-job__text" role="status">{job.progress.taggingPauseReason}</div>
+              ) : null}
               {job.progress?.currentPath && job.status === "running" ? (
                 <div className="gal-job__path" title={job.progress.currentPath}>
                   {job.progress.currentPath}

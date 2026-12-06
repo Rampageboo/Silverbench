@@ -228,6 +228,41 @@ def test_export_same_stem_collision_appends_hash_to_both_images_and_captions(lib
     assert all(p.stem.startswith("same_") for p in images)
 
 
+def test_training_dataset_prepares_each_caption_before_loading_the_next_record(library, tmp_path, monkeypatch):
+    from backend import gallery_prompts
+
+    folder = tmp_path / "images"
+    make_image(folder / "front.png")
+    make_image(folder / "side.png", "blue")
+    scan(library, folder)
+    ids = [row["id"] for row in library.list_assets()["items"]]
+    destination = tmp_path / "training"
+    destination.mkdir()
+
+    asset = library.asset
+    assemble = gallery_prompts.assemble_prompts
+    pending = []
+
+    def load_one(asset_id):
+        assert not pending
+        pending.append(asset_id)
+        return asset(asset_id)
+
+    def render_one(record, **kwargs):
+        assert pending.pop() == record["id"]
+        return assemble(record, **kwargs)
+
+    monkeypatch.setattr(library, "asset", load_one)
+    monkeypatch.setattr(gallery_prompts, "assemble_prompts", render_one)
+    result = library.export({
+        "ids": ids, "destination": str(destination), "mode": "train", "artifact": "dataset", "copyImages": True
+    })
+
+    assert not pending
+    assert result["count"] == 2
+    assert {path.name for path in destination.iterdir()} == {"front.png", "front.txt", "side.png", "side.txt", "dataset.toml"}
+
+
 def test_export_preflights_all_collisions_before_any_writes(library, tmp_path):
     folder = tmp_path / "images"
     make_image(folder / "fox.png")

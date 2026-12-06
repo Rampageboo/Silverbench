@@ -133,13 +133,6 @@ export function Sidebar({
           {collapsed ? null : <span className="shell-nav__text">Settings</span>}
         </button>
         <div className="shell-status">
-          <span
-            className="shell-status__item"
-            title={backendConnected ? "Backend connected" : "Backend disconnected — retrying"}
-          >
-            <span className={`ui-dot ${backendConnected ? "ui-dot--ok" : "ui-dot--danger"}`} />
-            {collapsed ? null : <span>{backendConnected ? "Backend" : "Offline"}</span>}
-          </span>
           <ModelMemoryStatus connected={backendConnected} collapsed={collapsed} />
           <UpdateStatus collapsed={collapsed} />
           <button

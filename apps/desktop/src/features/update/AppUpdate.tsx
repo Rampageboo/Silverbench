@@ -82,10 +82,8 @@ function UpdateDetails() {
 export function UpdateSettingsSection() {
   const { info, update, checking, progress, error, lastChecked, check, install } = useUpdateState();
   return (
-    <section className="settings-group">
-      <div className="settings-group__head">
-        <h3>About &amp; updates</h3>
-      </div>
+    <section className="settings-page">
+      <h3 className="settings-page__title">About &amp; updates</h3>
       <dl className="settings-kv">
         <div>
           <dt>Version</dt>

@@ -39,6 +39,7 @@ import { GalleryNav, type GalleryFilters } from "./GalleryNav";
 import {
   DEFAULT_RULES,
   buildPromptOptions,
+  collectLocationSelection,
   draftFromAsset,
   draftPatch,
   isActiveJob,
@@ -116,6 +117,11 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   /** Keyboard moved onto a position whose chunk is still loading. */
   const [pendingFocusIndex, setPendingFocusIndex] = useState<number | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [selectingLocation, setSelectingLocation] = useState(false);
+  const locationRequest = useRef<AbortController | null>(null);
+  const selectionRootId = active && loraStage === "lora-train" ? filters.rootId : undefined;
+  const selectionRootRef = useRef(selectionRootId);
+  selectionRootRef.current = selectionRootId;
   const anchorIndexRef = useRef<number | null>(null);
   const [drafts, setDrafts] = useState<Record<string, AssetDraft>>({});
   const [saving, setSaving] = useState(false);
@@ -132,6 +138,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
       // preference only
     }
   }, [prefs]);
+
+  useEffect(() => {
+    setSelectingLocation(false);
+    return () => {
+      locationRequest.current?.abort();
+      locationRequest.current = null;
+    };
+  }, [selectionRootId]);
 
   useEffect(() => {
     if (!active || moduleMode !== "train" || !status || initialTrainingRoot.current) return;
@@ -404,6 +418,31 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     setSelected((current) => new Set([...current, ...ids]));
   }, [data, grid.columns, grid.firstVisibleRow, grid.lastVisibleRow, total]);
 
+  async function selectCurrentLocation() {
+    if (!selectionRootId || locationRequest.current) return;
+    const controller = new AbortController();
+    locationRequest.current = controller;
+    setSelectingLocation(true);
+    try {
+      const { ids, missing } = await collectLocationSelection((offset, limit) =>
+        galleryApi.assets({ rootId: selectionRootId, offset, limit }, controller.signal)
+      );
+      if (controller.signal.aborted || selectionRootRef.current !== selectionRootId) return;
+      setSelected(new Set(ids));
+      if (missing) showToast(`已选中 ${ids.length} 张，跳过 ${missing} 张离线图片。`);
+      else if (!ids.length) showToast("当前图集没有可选图片。");
+    } catch (error) {
+      if (!controller.signal.aborted && selectionRootRef.current === selectionRootId) {
+        showToast(errorText(error), { variant: "error" });
+      }
+    } finally {
+      if (locationRequest.current === controller) {
+        locationRequest.current = null;
+        setSelectingLocation(false);
+      }
+    }
+  }
+
   const selectedIds = useMemo(() => [...selected], [selected]);
   let selectedInView = 0;
   for (let i = grid.startIndex; i < grid.endIndex; i += 1) {
@@ -633,6 +672,13 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
           </button>
         ) : null}
         {loraStage === "lora-train" ? (
+          <button type="button" className="ui-btn--sm" disabled={!selectionRootId || selectingLocation}
+            title={selectionRootId ? "包括当前搜索和筛选未显示的在线图片" : "先在左侧 Locations 选一个图集"}
+            onClick={() => void selectCurrentLocation()}>
+            {selectingLocation ? "正在全选…" : "全选当前图集"}
+          </button>
+        ) : null}
+        {loraStage === "lora-train" ? (
           <button type="button" className="ui-btn--sm ui-btn--solid" disabled={dirty || saving}
             title={dirty ? "先保存标签编辑" : undefined}
             onClick={() => setDialog({ kind: "archive", operation: "seal" })}>
@@ -685,6 +731,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
               <button
                 type="button"
                 className="ui-btn--ghost ui-btn--sm"
+                disabled={selectingLocation}
                 onClick={() => setSelected(new Set())}
               >
                 Clear selection
@@ -712,6 +759,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
               {!loraStage || loraStage === "lora-train" ? <button
                 type="button"
                 className="ui-btn--sm primary"
+                disabled={selectingLocation}
                 onClick={() => setDialog({ kind: "export", ids: selectedIds, options: promptOptions })}
               >
                 <IconDownload size={14} /> {loraStage ? "导出训练集…" : "Export…"}

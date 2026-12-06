@@ -11,6 +11,36 @@ import type {
 export type PromptFormat = "noobai" | "anima";
 export type PromptField = "positive" | "negative";
 
+/** Read the whole location independently of the thumbnails loaded by the grid. */
+export async function collectLocationSelection(
+  loadPage: (offset: number, limit: number) => Promise<{
+    total: number;
+    items: Array<Pick<GalleryAsset, "id" | "missing">>;
+  }>
+) {
+  const pageSize = 200;
+  const maxExport = 10_000;
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  let total: number | undefined;
+
+  do {
+    const page = await loadPage(seen.size, pageSize);
+    total ??= page.total;
+    if (total > maxExport) throw new Error(`一次最多导出 ${maxExport} 张图片。请分批选择。`);
+    if (page.total !== total || page.items.length !== Math.min(pageSize, total - seen.size)) {
+      throw new Error("图集在选择过程中发生了变化，请重试。");
+    }
+    for (const item of page.items) {
+      if (seen.has(item.id)) throw new Error("图集在选择过程中发生了变化，请重试。");
+      seen.add(item.id);
+      if (!item.missing) ids.push(item.id);
+    }
+  } while (seen.size < total);
+
+  return { ids, missing: total - ids.length };
+}
+
 // ── Content rating ───────────────────────────────────────────────────────────
 
 /**

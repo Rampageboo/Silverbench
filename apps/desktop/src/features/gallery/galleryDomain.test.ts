@@ -3,6 +3,7 @@ import type { GalleryJob } from "./galleryApi";
 import {
   DEFAULT_RULES,
   buildPromptOptions,
+  collectLocationSelection,
   draftFromAsset,
   draftPatch,
   formatProbability,
@@ -22,6 +23,27 @@ const asset = {
   notes: "",
   userEdits: { anima: { positive: "@artist, 1girl" } }
 };
+
+describe("collectLocationSelection", () => {
+  it("collects all online images across pages without including offline records", async () => {
+    const items = Array.from({ length: 501 }, (_, index) => ({ id: `image-${index}`, missing: index === 200 }));
+    const offsets: number[] = [];
+    const selection = await collectLocationSelection(async (offset, limit) => {
+      offsets.push(offset);
+      return { total: items.length, items: items.slice(offset, offset + limit) };
+    });
+
+    expect(offsets).toEqual([0, 200, 400]);
+    expect(selection).toEqual({ ids: items.filter(({ missing }) => !missing).map(({ id }) => id), missing: 1 });
+  });
+
+  it("rejects an incomplete selection if the location changes during paging", async () => {
+    await expect(collectLocationSelection(async (offset, limit) => ({
+      total: offset ? 200 : 201,
+      items: Array.from({ length: offset ? 0 : limit }, (_, index) => ({ id: `image-${index}`, missing: false }))
+    }))).rejects.toThrow("图集在选择过程中发生了变化");
+  });
+});
 
 function job(partial: Partial<GalleryJob>): GalleryJob {
   return {

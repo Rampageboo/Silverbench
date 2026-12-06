@@ -34,7 +34,7 @@ APP_DIR = Path(__file__).resolve().parent.parent
 # Scratch space for files picked outside any workspace; app settings sit next to it.
 SESSION_DIR = app_data_dir() / "scratch"
 # Bump when /health or /api/call routing changes so dev startup can restart stale backends.
-API_SCHEMA_VERSION = 28
+API_SCHEMA_VERSION = 29
 
 # Guards concurrent proxy transcodes for the same output file.
 _VIDEO_PROXY_LOCKS_GUARD = threading.Lock()

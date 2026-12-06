@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { UpdateSettingsSection } from "../features/update/AppUpdate";
 import { appSettings, writeAppSettings } from "../api";
 import {
@@ -9,7 +9,20 @@ import {
 } from "../app/startupOverlayMode";
 import { APP_THEME_OPTIONS, readAppTheme, writeAppTheme, type AppTheme } from "../app/appTheme";
 import { useWorkspace } from "../app/useWorkspace";
-import { GallerySettingsSection } from "../features/gallery/GallerySettingsSection";
+import {
+  GALLERY_SETTINGS_LABELS,
+  GallerySettingsSection,
+  type GallerySettingsPage
+} from "../features/gallery/GallerySettingsSection";
+import {
+  IconClose,
+  IconDownload,
+  IconFlow,
+  IconFolder,
+  IconSettings,
+  IconSliders,
+  IconTag
+} from "../ui/icons";
 import "./settings.css";
 
 type SettingsModalProps = {
@@ -27,23 +40,37 @@ const STARTUP_OPTIONS: StartupOption[] = [
   { value: "minimal", title: "Compact" }
 ];
 
+const SETTINGS_PAGES = [
+  { id: "general", label: "General", icon: IconSettings },
+  { id: "models", label: GALLERY_SETTINGS_LABELS.models, icon: IconTag },
+  { id: "tagging", label: GALLERY_SETTINGS_LABELS.tagging, icon: IconSliders },
+  { id: "comfyui", label: GALLERY_SETTINGS_LABELS.comfyui, icon: IconFlow },
+  { id: "workspace", label: "Workspace", icon: IconFolder },
+  { id: "updates", label: "Updates", icon: IconDownload }
+] as const;
+
+type SettingsPage = (typeof SETTINGS_PAGES)[number]["id"];
+
 export function SettingsModal({ open, onClose }: SettingsModalProps) {
   const [mode, setMode] = useState<StartupOverlayMode>(readStartupOverlayMode);
   const [theme, setTheme] = useState<AppTheme>(readAppTheme);
-  const [render, setRender] = useState(open);
-  const [visible, setVisible] = useState(false);
+  const [page, setPage] = useState<SettingsPage>("general");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const { workspace } = useWorkspace();
+  const galleryPage: GallerySettingsPage | null =
+    page === "models" || page === "tagging" || page === "comfyui" ? page : null;
 
   useEffect(() => {
-    if (open) {
-      setRender(true);
-      const frame = window.requestAnimationFrame(() => setVisible(true));
-      return () => window.cancelAnimationFrame(frame);
-    }
-    setVisible(false);
-    const timer = window.setTimeout(() => setRender(false), 200);
-    return () => window.clearTimeout(timer);
+    const element = dialog.current;
+    if (!element) return;
+    if (open && !element.open) element.showModal();
+    if (!open && element.open) element.close();
   }, [open]);
+
+  useEffect(() => {
+    if (panel.current) panel.current.scrollTop = 0;
+  }, [page]);
 
   useEffect(() => {
     if (!open) return;
@@ -63,15 +90,6 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
     };
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
   function selectMode(next: StartupOverlayMode) {
     setMode(next);
     writeStartupOverlayMode(next);
@@ -82,8 +100,6 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
     setTheme(next);
     writeAppTheme(next);
   }
-
-  if (!render) return null;
 
   const workspaceRows: Array<[string, string]> = workspace
     ? [
@@ -98,100 +114,125 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
     : [];
 
   return (
-    <div
-      className={`ui-dialog-scrim settings-scrim${visible ? " is-visible" : ""}`}
-      role="presentation"
-      onClick={onClose}
+    <dialog
+      ref={dialog}
+      className="settings-dialog"
+      aria-labelledby="app-settings-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
     >
-      <section
-        className="ui-dialog ui-dialog--wide settings-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="app-settings-title"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header className="ui-dialog__head">
-          <h2 id="app-settings-title" className="ui-dialog__title">
-            Settings
-          </h2>
-          <button type="button" className="ui-btn--ghost ui-btn--sm" onClick={onClose}>
-            Close
-          </button>
-        </header>
-        <div className="ui-dialog__body settings-dialog__body">
-          <section className="settings-group">
-            <div className="settings-group__head">
-              <h3>Appearance</h3>
-            </div>
-            <div className="settings-choices">
-              {APP_THEME_OPTIONS.map((option) => (
-                <label
-                  key={option.value}
-                  className={`settings-choice${theme === option.value ? " is-selected" : ""}`}
-                >
-                  <input
-                    type="radio"
-                    name="appTheme"
-                    value={option.value}
-                    checked={theme === option.value}
-                    onChange={() => selectTheme(option.value)}
-                  />
-                  <span className={`settings-swatch settings-swatch--${option.value}`} aria-hidden="true">
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                  <span className="settings-choice__copy">
-                    <strong>{option.title}</strong>
-                  </span>
-                </label>
-              ))}
-            </div>
-          </section>
-
-          <section className="settings-group">
-            <div className="settings-group__head">
-              <h3>Startup screen</h3>
-            </div>
-            <div className="ui-seg" role="radiogroup" aria-label="Startup screen">
-              {STARTUP_OPTIONS.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={mode === option.value}
-                  aria-pressed={mode === option.value}
-                  onClick={() => selectMode(option.value)}
-                >
-                  {option.title}
-                </button>
-              ))}
-            </div>
-          </section>
-
-          <UpdateSettingsSection />
-
-          <GallerySettingsSection open={open} />
-
-          <section className="settings-group">
-            <div className="settings-group__head">
-              <h3>Workspace</h3>
-            </div>
-            {workspace ? (
-              <dl className="settings-kv">
-                {workspaceRows.map(([key, value]) => (
-                  <div key={key}>
-                    <dt>{key}</dt>
-                    <dd>{value}</dd>
+      <header className="settings-dialog__head">
+        <h2 id="app-settings-title">Settings</h2>
+        <button
+          type="button"
+          className="ui-btn--ghost ui-btn--icon"
+          aria-label="Close settings"
+          onClick={onClose}
+        >
+          <IconClose size={18} />
+        </button>
+      </header>
+      <div className="settings-layout">
+        <nav className="settings-nav" aria-label="Settings categories">
+          {SETTINGS_PAGES.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className="settings-nav__item"
+              aria-current={id === page ? "page" : undefined}
+              onClick={() => setPage(id)}
+            >
+              <Icon />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+        <div className="settings-panel" ref={panel}>
+          <div className="settings-panel__content">
+            {page === "general" ? (
+              <>
+                <h3 className="settings-page__title">General</h3>
+                <section className="settings-group">
+                  <div className="settings-group__head">
+                    <h4>Appearance</h4>
                   </div>
-                ))}
-              </dl>
-            ) : (
-              <p className="settings-muted">No workspace is open.</p>
-            )}
-          </section>
+                  <div className="settings-choices">
+                    {APP_THEME_OPTIONS.map((option) => (
+                      <label
+                        key={option.value}
+                        className={`settings-choice${theme === option.value ? " is-selected" : ""}`}
+                      >
+                        <input
+                          type="radio"
+                          name="appTheme"
+                          value={option.value}
+                          checked={theme === option.value}
+                          onChange={() => selectTheme(option.value)}
+                        />
+                        <span
+                          className={`settings-swatch settings-swatch--${option.value}`}
+                          aria-hidden="true"
+                        >
+                          <i />
+                          <i />
+                          <i />
+                        </span>
+                        <span className="settings-choice__copy">
+                          <strong>{option.title}</strong>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="settings-group">
+                  <div className="settings-group__head">
+                    <h4>Startup screen</h4>
+                  </div>
+                  <div className="ui-seg" role="radiogroup" aria-label="Startup screen">
+                    {STARTUP_OPTIONS.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={mode === option.value}
+                        aria-pressed={mode === option.value}
+                        onClick={() => selectMode(option.value)}
+                      >
+                        {option.title}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              </>
+            ) : null}
+            {page === "updates" ? <UpdateSettingsSection /> : null}
+            {open ? <GallerySettingsSection page={galleryPage} /> : null}
+            {page === "workspace" ? (
+              <section className="settings-page">
+                <h3 className="settings-page__title">Workspace</h3>
+                {workspace ? (
+                  <dl className="settings-kv">
+                    {workspaceRows.map(([key, value]) => (
+                      <div key={key}>
+                        <dt>{key}</dt>
+                        <dd>{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                ) : (
+                  <p className="settings-muted">No workspace is open.</p>
+                )}
+              </section>
+            ) : null}
+          </div>
         </div>
-      </section>
-    </div>
+      </div>
+    </dialog>
   );
 }

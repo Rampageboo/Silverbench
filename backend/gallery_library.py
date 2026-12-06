@@ -21,6 +21,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from backend.app_settings import app_data_dir
 from backend.gallery_metadata import extract_metadata
+from backend.gallery_tagging_thermal import TaggingThermalPause, TaggingThrottle, get_tagging_load_settings
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"})
 MAX_PAGE = 200
@@ -155,7 +156,14 @@ class GalleryLibrary:
                 self._fts = True
             except sqlite3.OperationalError:
                 self._fts = False
-            # Paused jobs stay paused. An interrupted running job is safely enumerated again.
+            # Never start an interrupted tagging load on startup without a Resume.
+            if db.execute("SELECT 1 FROM jobs WHERE status='running' AND type IN ('wd','dataset-tags') LIMIT 1").fetchone():
+                db.execute(
+                    "UPDATE jobs SET status='paused', modified_at=?, "
+                    "progress=json_remove(json_set(progress, '$.taggingPauseReason', ?), '$.coolingDown') "
+                    "WHERE status IN ('running','queued') AND type IN ('wd','dataset-tags')",
+                    (_now(), "上次打标中断。确认设备冷却后点击 Resume。"),
+                )
             db.execute("UPDATE jobs SET status='queued', modified_at=? WHERE status='running'", (_now(),))
 
     def start(self) -> None:
@@ -186,6 +194,7 @@ class GalleryLibrary:
         from backend.gallery_prompts import assemble_prompts, gallery_rules
         if not isinstance(settings, dict):
             raise GalleryError("Gallery settings must be an object.")
+        get_tagging_load_settings(settings)
         get_capabilities(config=settings)  # Validates values, without loading model weights.
         if "rules" in settings and not isinstance(settings["rules"], dict):
             raise GalleryError("settings.rules must be an object.")
@@ -294,6 +303,23 @@ class GalleryLibrary:
             db.execute("UPDATE jobs SET progress=?,modified_at=?" + (",status=?" if status else "") +
                        (" WHERE id=? AND status='running'" if status else " WHERE id=? AND status IN ('running','paused','queued','cancelled')"),
                        (_json(progress), _now(), status, job_id) if status else (_json(progress), _now(), job_id))
+
+    def _pause_thermal_tagging(self, job_id: str, progress: dict, reason: str) -> None:
+        progress["taggingPauseReason"] = reason
+        stamp = _now()
+        with self.connection() as db:
+            changed = db.execute(
+                "UPDATE jobs SET progress=?, status='paused', modified_at=? WHERE id=? AND status='running'",
+                (_json(progress), stamp, job_id),
+            ).rowcount
+            if changed:
+                # Keep the next queued tagger from taking over the GPU immediately.
+                db.execute(
+                    "UPDATE jobs SET status='paused', modified_at=?, "
+                    "progress=json_set(progress, '$.taggingPauseReason', ?) "
+                    "WHERE type IN ('wd','dataset-tags') AND status='queued'",
+                    (stamp, reason),
+                )
 
     def _worker(self) -> None:
         while not self._stop.is_set():
@@ -837,10 +863,14 @@ class GalleryLibrary:
             progress["errors"] = [*progress["errors"], str(error)][-20:]
             self._progress(job_id, progress, "failed")
 
-    def selected(self, ids: list[str]) -> list[dict]:
+    @staticmethod
+    def _selected_ids(ids: list[str]) -> list[str]:
         if not isinstance(ids, list) or not ids or len(ids) > MAX_EXPORT or not all(isinstance(v, str) for v in ids):
             raise GalleryError(f"Select between 1 and {MAX_EXPORT} asset IDs.")
-        return [self.asset(asset_id) for asset_id in dict.fromkeys(ids)]
+        return list(dict.fromkeys(ids))
+
+    def selected(self, ids: list[str]) -> list[dict]:
+        return [self.asset(asset_id) for asset_id in self._selected_ids(ids)]
 
     def process(self, ids: list[str], model: str = "wd") -> dict:
         """Queue the configured gallery model or the same model pair used for datasets."""
@@ -904,10 +934,21 @@ class GalleryLibrary:
             if not row or row["status"] != "running":
                 return
         payload, progress = json.loads(row["payload"]), json.loads(row["progress"])
-        _hand_over_gpu()
+        throttle = TaggingThrottle(get_tagging_load_settings(self.get_settings()), progress)
+
+        def running():
+            if not self._running(job_id):
+                return False
+            throttle.check_temperature()
+            return True
+
+        def publish():
+            self._progress(job_id, progress)
+
         try:
+            _hand_over_gpu()
             for index in range(progress["nextIndex"], len(payload["ids"])):
-                if not self._running(job_id):
+                if not throttle.before_item(running, publish):
                     return
                 asset_id = payload["ids"][index]
                 process = None
@@ -917,7 +958,7 @@ class GalleryLibrary:
                     process = start_wd_worker(str(path), payload["config"])
                     deadline = time.monotonic() + 300
                     while True:
-                        if not self._running(job_id):
+                        if not running():
                             return  # finally owns termination; resume retries this image.
                         if time.monotonic() > deadline:
                             raise GalleryError("WD worker exceeded five minutes for one image.")
@@ -926,6 +967,8 @@ class GalleryLibrary:
                             break
                         except subprocess.TimeoutExpired:
                             continue
+                    if not running():
+                        return
                     response = json.loads(stdout)
                     if process.returncode or not response.get("ok"):
                         raise GalleryError(str(response.get("error") or stderr[-1000:] or "WD worker failed."))
@@ -933,6 +976,8 @@ class GalleryLibrary:
                     self.source_path(asset_id, verify_hash=True)
                     self._store_inference(asset_id, response["result"])
                     progress["imported"] += 1
+                except TaggingThermalPause:
+                    raise
                 except Exception as error:
                     progress["skipped"] += 1
                     progress["errors"] = [*progress["errors"], f"{asset_id}: {error}"][-20:]
@@ -946,9 +991,12 @@ class GalleryLibrary:
                             process.communicate()
                 progress["scanned"] += 1
                 progress["nextIndex"] = index + 1
-                self._progress(job_id, progress)
+                throttle.finish_item()
+                publish()
             progress["currentPath"] = ""
             self._progress(job_id, progress, "failed" if progress["skipped"] and not progress["imported"] else "completed")
+        except TaggingThermalPause as error:
+            self._pause_thermal_tagging(job_id, progress, str(error))
         except Exception as error:
             progress["errors"] = [*progress["errors"], str(error)][-20:]
             self._progress(job_id, progress, "failed")
@@ -1001,33 +1049,40 @@ class GalleryLibrary:
         total = len(assets) * len(stages)
         reused = sum(asset[column] == "array" for _, _, column in stages for asset in assets)
         progress = {"scanned": reused, "imported": reused, "skipped": 0, "total": total, "currentPath": "", "errors": []}
+        throttle = TaggingThrottle(get_tagging_load_settings(settings), progress)
 
         def running():
-            return self._running(job_id)
+            if not self._running(job_id):
+                return False
+            throttle.check_temperature()
+            return True
+
+        def publish():
+            self._progress(job_id, progress)
 
         try:
-            self._progress(job_id, progress)
+            publish()
             config = settings_for_dataset({**settings, "pixaiVersion": version})
             for adapter, model_id, column in stages:
                 pending = [asset["id"] for asset in assets if asset[column] != "array"]
-                if not running():
-                    return
                 if not pending:
                     continue
+                if not throttle.before_item(running, publish):
+                    return
                 progress["model"] = model_id
-                self._progress(job_id, progress)
+                publish()
                 _hand_over_gpu()
                 tagger = DatasetTagger(adapter, config)
                 try:
                     if tagger.reply(running) is None:
                         return
                     for asset_id in pending:
-                        if not running():
+                        if not throttle.before_item(running, publish):
                             return
                         try:
                             path = self.source_path(asset_id, verify_hash=True)
                             progress["currentPath"] = str(path)
-                            self._progress(job_id, progress)
+                            publish()
                             result = tagger.predict(path, running)
                             if result is None or not running():
                                 return
@@ -1040,11 +1095,14 @@ class GalleryLibrary:
                             progress["skipped"] += 1
                             progress["errors"] = [*progress["errors"], f"{asset_id}: {error}"][-20:]
                         progress["scanned"] += 1
-                        self._progress(job_id, progress)
+                        throttle.finish_item()
+                        publish()
                 finally:
                     tagger.close()
             progress["currentPath"] = ""
             self._progress(job_id, progress, "failed" if progress["skipped"] else "completed")
+        except TaggingThermalPause as error:
+            self._pause_thermal_tagging(job_id, progress, str(error))
         except Exception as error:
             if isinstance(error, FileNotFoundError) or "No module named" in str(error):
                 error = GalleryError(f"{error} Run tools/blender-gallery/setup_taggers.ps1 on this computer to verify the tagger runtime.")
@@ -1054,7 +1112,7 @@ class GalleryLibrary:
     def export(self, request: dict) -> dict:
         from backend.gallery_prompts import assemble_prompts, gallery_rules
 
-        records = self.selected(request.get("ids", []))
+        ids = self._selected_ids(request.get("ids", []))
         destination_text = request.get("destination", "")
         if not isinstance(destination_text, str) or not destination_text:
             raise GalleryError("Choose an explicit export destination directory.")
@@ -1087,12 +1145,24 @@ class GalleryLibrary:
             payloads[name] = payload
 
         warnings: list[str] = []
+        # Training exports only retain captions and source hashes. Keep dense
+        # model scores in the manifest only for explicit diagnostic reports.
         manifest = []
+        include_report = artifact in ("all", "json", "csv")
+        expected_images: dict[str, str] = {}
+        count = 0
+        with self.connection() as db:
+            filenames = dict(db.execute(
+                "SELECT a.id, a.filename FROM json_each(?) s JOIN assets a ON a.id=s.value", (_json(ids),)
+            ).fetchall())
+        if len(filenames) != len(ids):
+            raise KeyError(next(asset_id for asset_id in ids if asset_id not in filenames))
         stems: dict[str, int] = {}
-        for record in records:
-            key = Path(record["filename"]).stem.casefold()
+        for filename in filenames.values():
+            key = Path(filename).stem.casefold()
             stems[key] = stems.get(key, 0) + 1
-        for record in records:
+        for asset_id in ids:
+            record = self.asset(asset_id)
             rendered = assemble_prompts(record, options=options, rules=rules)
             warnings.extend(rendered.get("warnings", []))
             if not rendered["eligibleForTraining"]:
@@ -1114,9 +1184,12 @@ class GalleryLibrary:
                 source = self.source_path(record["id"], verify_hash=True)
                 image_name = stem + source.suffix.lower()
                 put(image_name, source)
-            manifest.append({"asset": record, "prompt": rendered, "captionFile": caption_name,
-                             "imageFile": image_name})
-        if not manifest:
+                expected_images[image_name] = asset_id
+            if include_report:
+                manifest.append({"asset": record, "prompt": rendered, "captionFile": caption_name,
+                                 "imageFile": image_name})
+            count += 1
+        if not count:
             raise GalleryError("None of the selected images meet the training rating filter.")
         if artifact in ("all", "json"):
             put("results.json", (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
@@ -1169,8 +1242,7 @@ class GalleryLibrary:
                             for block in iter(lambda: source.read(1024 * 1024), b""):
                                 stream.write(block)
                                 digest.update(block)
-                        expected = next(row["asset"]["id"] for row in manifest if row["imageFile"] == name)
-                        if digest.hexdigest() != expected:
+                        if digest.hexdigest() != expected_images[name]:
                             raise GalleryError("Source image changed during export; no export was retained.")
                     else:
                         stream.write(payload)
@@ -1178,5 +1250,5 @@ class GalleryLibrary:
             for path in created:
                 path.unlink(missing_ok=True)
             raise
-        return {"count": len(manifest), "destination": str(destination), "files": [str(destination / name) for name in names],
+        return {"count": count, "destination": str(destination), "files": [str(destination / name) for name in names],
                 "warnings": list(dict.fromkeys(warnings))}

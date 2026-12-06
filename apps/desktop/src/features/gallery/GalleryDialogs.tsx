@@ -4,6 +4,7 @@ import { IconClose, IconCopy } from "../../ui/icons";
 import {
   galleryApi,
   galleryImageUrl,
+  type GalleryExportRequest,
   type GalleryExportResult,
   type GallerySummary,
   type PromptOptions
@@ -613,7 +614,9 @@ export function ExportDialog({
   const [destination, setDestination] = useState("");
   const [format, setFormat] = useState<"noobai" | "anima">("anima");
   const [extension, setExtension] = useState<".txt" | ".atxt">(".atxt");
-  const [artifact, setArtifact] = useState<"all" | "captions" | "json" | "csv">("all");
+  const [artifact, setArtifact] = useState<NonNullable<GalleryExportRequest["artifact"]>>(
+    mode === "train" ? "dataset" : "all"
+  );
   const [copyImages, setCopyImages] = useState(mode === "train");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -679,7 +682,7 @@ export function ExportDialog({
     );
   }
 
-  const tomlNote = mode === "train" && copyImages;
+  const tomlNote = copyImages && (artifact === "dataset" || (mode === "train" && artifact === "all"));
   return (
     <Dialog
       title={`Export ${ids.length} images`}
@@ -738,6 +741,14 @@ export function ExportDialog({
       <div className="ui-field">
         <span className="ui-field__label">Output</span>
         <div className="ui-seg gal-seg-wrap">
+          {mode === "train" ? (
+            <button type="button" aria-pressed={artifact === "dataset"} onClick={() => {
+              setArtifact("dataset");
+              setCopyImages(true);
+            }}>
+              Training dataset
+            </button>
+          ) : null}
           {(
             [
               ["all", "Captions + results.json + results.csv"],
@@ -761,7 +772,11 @@ export function ExportDialog({
         <input
           type="checkbox"
           checked={copyImages}
-          onChange={(event) => setCopyImages(event.target.checked)}
+          onChange={(event) => {
+            const checked = event.target.checked;
+            setCopyImages(checked);
+            if (!checked && artifact === "dataset") setArtifact("captions");
+          }}
         />
         Copy images too
       </label>

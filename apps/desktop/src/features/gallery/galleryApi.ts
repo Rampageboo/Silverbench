@@ -101,6 +101,10 @@ export type GalleryJob = {
     completedRoots?: string[];
     nextIndex?: number;
     total?: number;
+    coolingDown?: boolean;
+    gpuTemperatureC?: number;
+    gpuTemperatureLimitC?: number;
+    taggingPauseReason?: string;
   };
 };
 export type GalleryCapabilities = JsonObject & {
@@ -151,6 +155,12 @@ export type GallerySettings = JsonObject & {
   pixaiV10Directory?: string;
   pixaiVersion?: PixaiVersion;
   modelThresholds?: TaggerThresholds;
+  taggingLowLoad?: {
+    enabled: boolean;
+    batchSize: number;
+    cooldownSeconds: number;
+    maxGpuTempC: number;
+  };
   pixaiUniqueGeneral?: boolean;
   trainingRating?: "all" | "safe";
   captionModelPath?: string;
