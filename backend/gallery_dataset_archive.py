@@ -12,7 +12,7 @@ from PIL import Image
 from backend import gallery_character_render as renderer
 from backend.gallery_character_dataset import MARKER, absolute
 from backend.gallery_library import GalleryError, _digest
-from backend.gallery_prompts import assemble_prompts, load_rules
+from backend.gallery_prompts import assemble_prompts, gallery_rules
 
 ARCHIVE = "dataset-archive.json"
 FORMAT = 1
@@ -151,8 +151,9 @@ def seal(library, payload, *, on_progress, cancelled):
     if not isinstance(caption_options, dict):
         raise GalleryError("Training caption rules must be an object.")
     options = {"trigger": setup["trigger"], **caption_options, "mode": "train"}
-    rules = library.get_settings().get("rules") or load_rules()
+    rules = gallery_rules(library.get_settings())
     shots = []
+    matched = set()
     copy_hash = _digest(model)
     with TemporaryDirectory(dir=archive.parent, prefix=".seal-") as temporary:
         work = Path(temporary)
@@ -161,6 +162,7 @@ def seal(library, payload, *, on_progress, cancelled):
         for name, item in files.items():
             if selected is not None and item["sha256"] not in selected:
                 continue
+            matched.add(item["sha256"])
             if cancelled.is_set():
                 raise renderer.RenderCancelled()
             path = dataset / local_name(name, ".png")
@@ -177,14 +179,18 @@ def seal(library, payload, *, on_progress, cancelled):
             except KeyError:
                 record = {"caption": source_text.rstrip("\r\n")}
             rendered = assemble_prompts(record, options=options, rules=rules)
+            if not rendered["eligibleForTraining"]:
+                continue
             captions = {form: rendered[form]["positive"].rstrip() + "\n" for form in ("noobai", "anima")}
             row.update(id=path.stem, pixelHash=pixel_hash(path), sourceCaption=source_text, captions=captions,
                        captionHashes={form: text_hash(text) for form, text in captions.items()},
                        annotations={key: record.get(key) for key in ("caption", "notes", "personalTags", "userEdits")},
                        captionWarnings=rendered["warnings"])
             shots.append(row)
-        if not shots or selected is not None and {row["sha256"] for row in shots} != selected:
+        if selected is not None and matched != selected:
             raise GalleryError("Select only accepted images in this completed dataset.")
+        if not shots:
+            raise GalleryError("No accepted images match the current training rating filter.")
         copy = package / "source.blend"
         report = work / "build.json"
         blender = renderer._blender()

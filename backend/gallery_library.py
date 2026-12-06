@@ -183,14 +183,13 @@ class GalleryLibrary:
 
     def save_settings(self, settings: dict) -> dict:
         from backend.gallery_inference import get_capabilities
-        from backend.gallery_prompts import assemble_prompts
+        from backend.gallery_prompts import assemble_prompts, gallery_rules
         if not isinstance(settings, dict):
             raise GalleryError("Gallery settings must be an object.")
         get_capabilities(config=settings)  # Validates values, without loading model weights.
-        if "rules" in settings:
-            if not isinstance(settings["rules"], dict):
-                raise GalleryError("settings.rules must be an object.")
-            assemble_prompts({}, rules=settings["rules"])
+        if "rules" in settings and not isinstance(settings["rules"], dict):
+            raise GalleryError("settings.rules must be an object.")
+        assemble_prompts({}, rules=gallery_rules(settings))
         text = _json(settings)
         if len(text.encode("utf-8")) > 1024 * 1024:
             raise GalleryError("Gallery settings exceed the 1 MiB limit.")
@@ -572,10 +571,9 @@ class GalleryLibrary:
                 raise KeyError(asset_id)
             record = self._record(db, row)
             record.update(edits)
-            from backend.gallery_prompts import assemble_prompts, load_rules
-            settings = self.get_settings()
-            rules = settings.get("rules") if isinstance(settings.get("rules"), dict) else load_rules()
-            assemble_prompts(record, rules=rules)  # Invalid edits roll back before persistence.
+            from backend.gallery_prompts import assemble_prompts, gallery_rules
+
+            assemble_prompts(record, rules=gallery_rules(self.get_settings()))  # Invalid edits roll back before persistence.
             for key, value in edits.items():
                 db.execute(f"UPDATE assets SET {allowed[key]}=? WHERE id=?", (_json(value) if isinstance(value, (dict, list)) else value, asset_id))
             db.execute("UPDATE assets SET modified_at=? WHERE id=?", (_now(), asset_id))
@@ -845,29 +843,43 @@ class GalleryLibrary:
         return [self.asset(asset_id) for asset_id in dict.fromkeys(ids)]
 
     def process(self, ids: list[str], model: str = "wd") -> dict:
-        """Queue the real optional WD worker only when local prerequisites are ready."""
-        from backend.gallery_inference import get_capabilities
+        """Queue the configured gallery model or the same model pair used for datasets."""
+        from backend.gallery_inference import PIXAI_ADAPTERS, PIXAI_DEFAULT_VERSION, get_capabilities
 
-        if model != "wd":
-            raise GalleryError("Use WD for manual gallery tagging. PixAI runs in the post-render dataset job.")
+        allowed = ("wd", "dataset", "pixai", "pixai_v09", "pixai_v10")
+        if model not in allowed:
+            raise GalleryError("Choose WD, a PixAI version, or both dataset taggers.")
         records = self.selected(ids)
         config = self.get_settings()
-        adapter = get_capabilities(config=config).get("adapters", {}).get("wd_onnx", {})
-        if not adapter.get("ready"):
-            raise GalleryError("WD processing is unavailable: " + "; ".join(adapter.get("blockers") or ["Configure local model and tags files in Settings."]))
+        version = config.get("pixaiVersion", PIXAI_DEFAULT_VERSION)
+        if model in ("pixai_v09", "pixai_v10"):
+            version = "v0.9" if model == "pixai_v09" else "v1.0"
+        capabilities = get_capabilities(config=config)["adapters"]
+        adapters = ["wd_onnx"] if model == "wd" else [PIXAI_ADAPTERS[version][0]]
+        if model == "dataset":
+            adapters.insert(0, "dataset_wd")
+        for name in adapters:
+            adapter = capabilities[name]
+            if not adapter.get("ready"):
+                raise GalleryError(f"{adapter.get('modelId') or name} unavailable: "
+                                   + "; ".join(adapter.get("blockers") or ["Configure the local model in Settings."]))
         for record in records:
             self.source_path(record["id"])
         progress = {"scanned": 0, "imported": 0, "skipped": 0, "nextIndex": 0,
                     "total": len(records), "currentPath": "", "errors": []}
-        payload = {"ids": [record["id"] for record in records], "config": config}
+        payload = {"ids": [record["id"] for record in records], "config": config, "pixaiVersion": version,
+                   "pixaiOnly": model.startswith("pixai")}
+        job_type = "wd" if model == "wd" else "dataset-tags"
         stamp, job_id = _now(), uuid.uuid4().hex
         with self.connection() as db:
-            db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", (job_id, "[]", "queued", _json(progress), stamp, stamp, "wd", _json(payload)))
+            db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", (job_id, "[]", "queued", _json(progress), stamp, stamp, job_type, _json(payload)))
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         self._wake.set()
         return self._job(row)
 
     def _store_inference(self, asset_id: str, result: dict) -> None:
+        from backend.gallery_inference import RATING_NAMES
+
         model_id = result.get("modelId")
         if not isinstance(model_id, str) or not model_id or not isinstance(result.get("tags"), list):
             raise GalleryError("Tagger returned an invalid model identity or tag list.")
@@ -877,9 +889,10 @@ class GalleryLibrary:
                 raise KeyError(asset_id)
             record = self._record(db, row)
             record["modelTags"][model_id] = result
-            ratings = [tag for tag in result["tags"] if tag.get("category") in (9, "rating")
-                       and tag.get("name") in ("general", "sensitive", "questionable", "explicit")]
-            rating = max(ratings, key=lambda tag: tag.get("probability", 0))["name"] if ratings else row["content_rating"]
+            ratings = [(tag.get("probability", 0), RATING_NAMES.get(tag["name"], tag["name"]))
+                       for tag in result["tags"] if tag.get("category") in (9, "rating") and tag.get("name")
+                       and (tag["name"] in RATING_NAMES or tag["name"] in RATING_NAMES.values())]
+            rating = max(ratings)[1] if ratings else row["content_rating"]
             db.execute("UPDATE assets SET model_tags=?,content_rating=?,modified_at=? WHERE id=?", (_json(record["modelTags"]), rating, _now(), asset_id))
             self._set_search(db, asset_id, self._search_text(record))
 
@@ -941,6 +954,8 @@ class GalleryLibrary:
             self._progress(job_id, progress, "failed")
 
     def _queue_dataset_tags(self, db: sqlite3.Connection, root_id: str) -> None:
+        from backend.gallery_inference import PIXAI_DEFAULT_VERSION
+
         root = db.execute("SELECT source FROM roots WHERE id=?", (root_id,)).fetchone()
         if not root or root["source"] != TRAINING_RENDER_SOURCE:
             return
@@ -952,24 +967,37 @@ class GalleryLibrary:
             return
         stamp = _now()
         progress = {"scanned": 0, "imported": 0, "skipped": 0, "currentPath": "", "errors": []}
+        payload = {"pixaiVersion": self.get_settings().get("pixaiVersion", PIXAI_DEFAULT_VERSION)}
         db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)",
-                   (uuid.uuid4().hex, root_ids, "queued", _json(progress), stamp, stamp, "dataset-tags", "{}"))
+                   (uuid.uuid4().hex, root_ids, "queued", _json(progress), stamp, stamp, "dataset-tags", _json(payload)))
 
     def _run_dataset_tag_job(self, job_id: str) -> None:
         from backend.gallery_dataset_tagging import DatasetTagger, WD_MODEL_ID, settings_for_dataset
-        from backend.gallery_inference import PIXAI_MODEL_ID
+        from backend.gallery_inference import PIXAI_ADAPTERS, PIXAI_DEFAULT_VERSION
 
         with self.connection() as db:
             row = db.execute("SELECT * FROM jobs WHERE id=? AND status='running'", (job_id,)).fetchone()
             if row is None:
                 return
-            root_id, = json.loads(row["root_ids"])
+            payload = json.loads(row["payload"])
+            settings = self.get_settings()
+            version = payload.get("pixaiVersion", settings.get("pixaiVersion", PIXAI_DEFAULT_VERSION))
+            adapter, model_id = PIXAI_ADAPTERS[version]
+            roots = json.loads(row["root_ids"])
+            if roots:
+                scope = "JOIN paths p ON p.asset_id=a.id WHERE p.root_id=? AND p.missing=0"
+                source = roots[0]
+            else:
+                scope = "WHERE a.id IN (SELECT value FROM json_each(?))"
+                source = _json(payload.get("ids", []))
             assets = db.execute(
                 "SELECT DISTINCT a.id, json_type(a.model_tags, ?) AS wd, json_type(a.model_tags, ?) AS pixai "
-                "FROM paths p JOIN assets a ON a.id=p.asset_id WHERE p.root_id=? AND p.missing=0 ORDER BY a.id",
-                (f'$."{WD_MODEL_ID}".tags', f'$."{PIXAI_MODEL_ID}".tags', root_id),
+                f"FROM assets a {scope} ORDER BY a.id",
+                (f'$."{WD_MODEL_ID}".tags', f'$."{model_id}".tags', source),
             ).fetchall()
-        stages = [("wd_onnx", WD_MODEL_ID, "wd"), ("pixai", PIXAI_MODEL_ID, "pixai")]
+        stages = [(adapter, model_id, "pixai")]
+        if not payload.get("pixaiOnly"):
+            stages.insert(0, ("wd_onnx", WD_MODEL_ID, "wd"))
         total = len(assets) * len(stages)
         reused = sum(asset[column] == "array" for _, _, column in stages for asset in assets)
         progress = {"scanned": reused, "imported": reused, "skipped": 0, "total": total, "currentPath": "", "errors": []}
@@ -979,7 +1007,7 @@ class GalleryLibrary:
 
         try:
             self._progress(job_id, progress)
-            config = settings_for_dataset(self.get_settings())
+            config = settings_for_dataset({**settings, "pixaiVersion": version})
             for adapter, model_id, column in stages:
                 pending = [asset["id"] for asset in assets if asset[column] != "array"]
                 if not running():
@@ -1024,7 +1052,7 @@ class GalleryLibrary:
             self._progress(job_id, progress, "failed")
 
     def export(self, request: dict) -> dict:
-        from backend.gallery_prompts import assemble_prompts, load_rules
+        from backend.gallery_prompts import assemble_prompts, gallery_rules
 
         records = self.selected(request.get("ids", []))
         destination_text = request.get("destination", "")
@@ -1046,7 +1074,7 @@ class GalleryLibrary:
         if request.get("mode", "prompt") not in ("prompt", "train"):
             raise GalleryError("Export mode must be prompt or train.")
         settings = self.get_settings()
-        rules = settings.get("rules") if isinstance(settings.get("rules"), dict) else load_rules()
+        rules = gallery_rules(settings)
         options = {**request.get("options", {}), **{k: v for k, v in request.items() if k not in
                    ("ids", "destination", "format", "extension", "copyImages", "artifact", "options")}}
         payloads: dict[str, bytes | Path] = {}
@@ -1067,6 +1095,8 @@ class GalleryLibrary:
         for record in records:
             rendered = assemble_prompts(record, options=options, rules=rules)
             warnings.extend(rendered.get("warnings", []))
+            if not rendered["eligibleForTraining"]:
+                continue
             stem = Path(record["filename"]).stem
             if stems[stem.casefold()] > 1:
                 stem = stem[:200] + "_" + record["id"][:16]
@@ -1086,6 +1116,8 @@ class GalleryLibrary:
                 put(image_name, source)
             manifest.append({"asset": record, "prompt": rendered, "captionFile": caption_name,
                              "imageFile": image_name})
+        if not manifest:
+            raise GalleryError("None of the selected images meet the training rating filter.")
         if artifact in ("all", "json"):
             put("results.json", (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
         if artifact in ("all", "csv"):
@@ -1146,5 +1178,5 @@ class GalleryLibrary:
             for path in created:
                 path.unlink(missing_ok=True)
             raise
-        return {"count": len(records), "destination": str(destination), "files": [str(destination / name) for name in names],
+        return {"count": len(manifest), "destination": str(destination), "files": [str(destination / name) for name in names],
                 "warnings": list(dict.fromkeys(warnings))}

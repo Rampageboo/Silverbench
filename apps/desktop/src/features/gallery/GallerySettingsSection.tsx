@@ -8,7 +8,8 @@ import {
   type ComfyUiCheck,
   type ControlKind,
   type GalleryCapabilities,
-  type GallerySettings
+  type GallerySettings,
+  type TaggerThresholds
 } from "./galleryApi";
 
 const ALL_KINDS: ControlKind[] = ["pose", "depth", "lineart", "canny"];
@@ -23,6 +24,11 @@ type Fields = {
   deviceId: string;
   wdProfileV3: boolean;
   pixaiModelPath: string;
+  pixaiV10Directory: string;
+  pixaiVersion: NonNullable<GallerySettings["pixaiVersion"]>;
+  modelThresholds: TaggerThresholds;
+  pixaiUniqueGeneral: boolean;
+  trainingRating: NonNullable<GallerySettings["trainingRating"]>;
   captionModelPath: string;
   comfyuiPath: string;
   autoReverse: boolean;
@@ -38,6 +44,11 @@ function fieldsFrom(settings: GallerySettings): Fields {
     deviceId: settings.deviceId === undefined ? "" : String(settings.deviceId),
     wdProfileV3: settings.wdProfile === "wd-v3",
     pixaiModelPath: settings.pixaiModelPath ?? "",
+    pixaiV10Directory: settings.pixaiV10Directory ?? "",
+    pixaiVersion: settings.pixaiVersion ?? "v1.0",
+    modelThresholds: settings.modelThresholds ?? {},
+    pixaiUniqueGeneral: settings.pixaiUniqueGeneral ?? true,
+    trainingRating: settings.trainingRating ?? "all",
     captionModelPath: settings.captionModelPath ?? "",
     comfyuiPath: settings.comfyuiPath ?? "",
     autoReverse: settings.autoReverse !== false,
@@ -64,7 +75,7 @@ function AdapterState({ name, adapter }: { name: string; adapter: GalleryCapabil
   return (
     <div className="gset-adapter">
       <div className="gset-adapter__head">
-        <strong>{name}</strong>
+        <strong>{adapter.modelId || name}{name === "dataset_wd" ? " · dataset runtime" : ""}</strong>
         <span className={`gal-src gal-src--${tone}`}>{state}</span>
       </div>
       {adapter.blockers?.length ? (
@@ -75,6 +86,52 @@ function AdapterState({ name, adapter }: { name: string; adapter: GalleryCapabil
         </ul>
       ) : null}
     </div>
+  );
+}
+
+const PIXAI_V10_DEFAULTS = { general: .17, character: .27, style: .15, copyright: .24, meta: .17, rating: .41 };
+const THRESHOLD_MODELS = [
+  { id: "pixai-labs/pixai-tagger-v1.0", label: "PixAI v1.0", categories: Object.keys(PIXAI_V10_DEFAULTS) },
+  { id: "pixai-labs/pixai-tagger-v0.9", label: "PixAI v0.9", categories: ["general", "character"] },
+  { id: "SmilingWolf/wd-eva02-large-tagger-v3", label: "WD EVA02-Large v3", categories: ["general", "character", "artist", "copyright", "rating"] }
+];
+
+function ThresholdFields({ values, onChange }: { values: TaggerThresholds; onChange: (value: TaggerThresholds) => void }) {
+  return (
+    <details className="ui-field">
+      <summary>Model thresholds by category</summary>
+      {THRESHOLD_MODELS.map(({ id, label, categories }) => (
+        <details key={id} className="ui-field">
+          <summary>{label}</summary>
+          {(["prompt", "train"] as const).map((mode) => (
+            <fieldset key={mode} className="ui-field">
+              <legend>{mode === "train" ? "Training" : "Prompt"}</legend>
+              {categories.map((category) => {
+                const recommended = id === THRESHOLD_MODELS[0].id
+                  ? PIXAI_V10_DEFAULTS[category as keyof typeof PIXAI_V10_DEFAULTS]
+                  : category === "character" ? (mode === "train" ? .85 : .75) : (mode === "train" ? .45 : .30);
+                return (
+                  <label className="ui-field" key={category}>
+                    <span className="ui-field__label">{category}</span>
+                    <input type="number" min={0} max={1} step=".01"
+                      placeholder={String(recommended)}
+                      value={values[id]?.[mode]?.[category] ?? ""}
+                      onChange={(event) => {
+                        const next = { ...values[id]?.[mode] };
+                        const value = event.target.valueAsNumber;
+                        if (Number.isFinite(value)) next[category] = value;
+                        else delete next[category];
+                        onChange({ ...values, [id]: { ...values[id], [mode]: next } });
+                      }}
+                    />
+                  </label>
+                );
+              })}
+            </fieldset>
+          ))}
+        </details>
+      ))}
+    </details>
   );
 }
 
@@ -172,6 +229,11 @@ export function GallerySettingsSection({ open }: { open: boolean }) {
       assign("wdTagsPath", fields.wdTagsPath);
       assign("wdModelId", fields.wdModelId);
       assign("pixaiModelPath", fields.pixaiModelPath);
+      assign("pixaiV10Directory", fields.pixaiV10Directory);
+      next.pixaiVersion = fields.pixaiVersion;
+      next.pixaiUniqueGeneral = fields.pixaiUniqueGeneral;
+      next.trainingRating = fields.trainingRating;
+      next.modelThresholds = fields.modelThresholds;
       assign("captionModelPath", fields.captionModelPath);
       assign("comfyuiPath", fields.comfyuiPath);
       next.autoReverse = fields.autoReverse;
@@ -308,11 +370,39 @@ export function GallerySettingsSection({ open }: { open: boolean }) {
             WD v3 ONNX model and tag list (wd-v3 profile)
           </label>
           <PathField
-            label="PixAI Tagger weights"
+            label="PixAI v0.9 weights"
             kind="file"
             value={fields.pixaiModelPath}
             onChange={(value) => set({ pixaiModelPath: value })}
           />
+          <PathField
+            label="PixAI v1.0 model folder"
+            value={fields.pixaiV10Directory}
+            onChange={(value) => set({ pixaiV10Directory: value })}
+            hint="Defaults to pixai-tagger-v1.0 under the configured NAS tagger folder."
+          />
+          <label className="ui-field">
+            <span className="ui-field__label">PixAI version for tagging and captions</span>
+            <select value={fields.pixaiVersion} onChange={(event) =>
+              set({ pixaiVersion: event.target.value === "v0.9" ? "v0.9" : "v1.0" })}>
+              <option value="v1.0">PixAI v1.0</option>
+              <option value="v0.9">PixAI v0.9</option>
+            </select>
+          </label>
+          <label className="gal-check">
+            <input type="checkbox" checked={fields.pixaiUniqueGeneral} onChange={(event) =>
+              set({ pixaiUniqueGeneral: event.target.checked })} />
+            Include general tags unique to v1.0 in training at 0.50 or above
+          </label>
+          <label className="ui-field">
+            <span className="ui-field__label">Training export rating</span>
+            <select value={fields.trainingRating} onChange={(event) =>
+              set({ trainingRating: event.target.value === "safe" ? "safe" : "all" })}>
+              <option value="all">All ratings</option>
+              <option value="safe">Safe only</option>
+            </select>
+          </label>
+          <ThresholdFields values={fields.modelThresholds} onChange={(modelThresholds) => set({ modelThresholds })} />
           <PathField
             label="Caption model"
             kind="file"
@@ -323,7 +413,7 @@ export function GallerySettingsSection({ open }: { open: boolean }) {
       )}
       {capabilities ? (
         <div className="gset-caps">
-          {Object.entries(capabilities.adapters ?? {}).map(([name, adapter]) => (
+          {Object.entries(capabilities.adapters ?? {}).filter(([name]) => name !== "pixai").map(([name, adapter]) => (
             <AdapterState key={name} name={name} adapter={adapter} />
           ))}
           {capabilities.selectionBlockers?.length ? (

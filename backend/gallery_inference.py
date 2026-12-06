@@ -17,10 +17,16 @@ from pathlib import Path
 import subprocess
 import sys
 
-_PATH_KEYS = ("wdModelPath", "wdTagsPath", "pixaiModelPath", "captionModelPath")
-_CONFIG_KEYS = _PATH_KEYS + ("wdModelId", "wdProfile", "wdModelSha256", "wdTagsSha256", "deviceId")
+_PATH_KEYS = ("wdModelPath", "wdTagsPath", "pixaiModelPath", "pixaiV10Directory", "captionModelPath")
+_CONFIG_KEYS = _PATH_KEYS + ("wdModelId", "wdProfile", "wdModelSha256", "wdTagsSha256", "deviceId", "pixaiVersion")
 _CATEGORIES = {0: "general", 1: "artist", 3: "copyright", 4: "character", 9: "rating"}
 PIXAI_MODEL_ID = "pixai-labs/pixai-tagger-v0.9"
+PIXAI_V10_MODEL_ID = "pixai-labs/pixai-tagger-v1.0"
+PIXAI_DEFAULT_VERSION = "v1.0"
+PIXAI_ADAPTERS = {"v0.9": ("pixai_v09", PIXAI_MODEL_ID), "v1.0": ("pixai_v10", PIXAI_V10_MODEL_ID)}
+PIXAI_V10_THRESHOLDS = {"general": .17, "character": .27, "style": .15, "copyright": .24, "meta": .17, "rating": .41}
+WD_MODEL_ID = "SmilingWolf/wd-eva02-large-tagger-v3"
+RATING_NAMES = {"rating:g": "general", "rating:s": "sensitive", "rating:q": "questionable", "rating:e": "explicit"}
 
 
 def _config(config):
@@ -37,6 +43,8 @@ def _config(config):
             raise ValueError(f"{key} must be a string")
         elif key.endswith("Sha256") and value and (len(value) != 64 or any(c not in "0123456789abcdefABCDEF" for c in value)):
             raise ValueError(f"{key} must be a SHA256 hexadecimal digest")
+    if result.get("pixaiVersion", PIXAI_DEFAULT_VERSION) not in PIXAI_ADAPTERS:
+        raise ValueError("pixaiVersion must be v0.9 or v1.0")
     return result
 
 
@@ -58,7 +66,7 @@ def _file_state(value):
     return {"path": str(path), "configured": True, "exists": exists}
 
 
-def get_capabilities(config=None):
+def get_capabilities(config=None, *, include_dataset=True):
     """Report prerequisites, never conflate configured paths with proven inference.
 
     ``ready`` means the WD worker can be attempted. ``runtimeVerified`` remains
@@ -93,16 +101,19 @@ def get_capabilities(config=None):
           "modelId": config.get("wdModelId", ""), "profile": config.get("wdProfile", ""),
           "blockers": blockers, "providers": providers, "fullProbabilities": True,
           "execution": "explicit-background-subprocess", "license": "Owner must obtain weights and accept any applicable license", "files": {key: files[key] for key in ("wdModelPath", "wdTagsPath")}}
-    pixai = {"implemented": True, "ready": False, "runtimeVerified": False,
-             "modelId": PIXAI_MODEL_ID, "execution": "character-dataset",
-             "files": {"pixaiModelPath": files["pixaiModelPath"]},
-             "blockers": ["PixAI runs in the post-render dataset worker. Its GPU runtime and files are checked when that job starts."]}
+    dataset = {}
+    if include_dataset:
+        from backend.gallery_dataset_tagging import dataset_capabilities
+
+        dataset = dataset_capabilities(config)
+        dataset["pixai"] = dataset["pixai_v09"]  # Compatibility for callers of the former single-version capability.
     caption = {"implemented": False, "ready": False, "runtimeVerified": False,
                "files": {"captionModelPath": files["captionModelPath"]},
                "blockers": ["Local caption model and validated GPU adapter are not supplied", "Owner must supply licensed model files and caption validation fixtures"]}
     return {"available": wd["ready"], "runtimeVerified": False, "networkTransfers": False,
             "cpuFallback": False, "packages": packages, "config": config,
-            "adapters": {"wd_onnx": wd, "pixai": pixai, "captioner": caption},
+            "adapters": {"wd_onnx": wd, **dataset, "captioner": caption},
+            "pixaiVersion": config.get("pixaiVersion", PIXAI_DEFAULT_VERSION),
             "selectionValidated": False,
             "selectionBlockers": ["Remielle ground-truth fixtures have not been supplied", "Generation-metadata validation fixtures have not been supplied", "Dual-tagger and caption benchmark acceptance is pending"],
             "runtimeError": runtime_error}
@@ -128,7 +139,7 @@ def run_wd_onnx(image_path, config):
 
 def load_wd_onnx(config):
     config = _config(config)
-    capabilities = get_capabilities(config)
+    capabilities = get_capabilities(config, include_dataset=False)
     adapter = capabilities["adapters"]["wd_onnx"]
     if not adapter["ready"]:
         raise RuntimeError("; ".join(adapter["blockers"]))
@@ -205,6 +216,9 @@ def scored_tags(schema, values):
     scores = [float(value) for value in values]
     if len(scores) != len(schema) or any(not math.isfinite(score) or not 0 <= score <= 1 for score in scores):
         raise ValueError("Model output must contain one probability between 0 and 1 for each label")
+    allowed = set(_CATEGORIES.values()) | set(PIXAI_V10_THRESHOLDS)
+    if any(category not in allowed for _, category in schema):
+        raise ValueError("Model output contains an unsupported tag category")
     return [{"name": name, "category": category, "probability": score}
             for (name, category), score in zip(schema, scores)]
 

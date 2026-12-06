@@ -121,6 +121,7 @@ export type GalleryCapabilities = JsonObject & {
   runtimeVerified: boolean;
   networkTransfers: boolean;
   cpuFallback: boolean;
+  pixaiVersion?: PixaiVersion;
   adapters: Record<
     string,
     {
@@ -128,6 +129,7 @@ export type GalleryCapabilities = JsonObject & {
       ready: boolean;
       runtimeVerified: boolean;
       blockers: string[];
+      modelId?: string;
       [key: string]: unknown;
     }
   >;
@@ -135,6 +137,8 @@ export type GalleryCapabilities = JsonObject & {
   selectionBlockers: string[];
   unimplemented: string[];
 };
+export type PixaiVersion = "v0.9" | "v1.0";
+export type TaggerThresholds = Record<string, Partial<Record<"prompt" | "train", Record<string, number>>>>;
 export type GallerySettings = JsonObject & {
   wdModelPath?: string;
   wdTagsPath?: string;
@@ -144,6 +148,11 @@ export type GallerySettings = JsonObject & {
   wdTagsSha256?: string;
   deviceId?: number;
   pixaiModelPath?: string;
+  pixaiV10Directory?: string;
+  pixaiVersion?: PixaiVersion;
+  modelThresholds?: TaggerThresholds;
+  pixaiUniqueGeneral?: boolean;
+  trainingRating?: "all" | "safe";
   captionModelPath?: string;
   rules?: JsonObject;
   /** This computer's ComfyUI folder (portable bundle or the ComfyUI folder itself). */
@@ -377,8 +386,8 @@ export const galleryApi = {
   jobs: (signal?: AbortSignal) => galleryRequest<GalleryJob[]>("/jobs", undefined, signal),
   controlJob: (id: string, action: "pause" | "resume" | "cancel", signal?: AbortSignal) =>
     galleryRequest<GalleryJob>(`/jobs/${encodeURIComponent(id)}/${action}`, {}, signal),
-  process: (ids: string[], signal?: AbortSignal) =>
-    galleryRequest<GalleryJob>("/process", { ids, model: "wd" }, signal),
+  process: (ids: string[], model: "wd" | "dataset" | "pixai_v09" | "pixai_v10" = "wd", signal?: AbortSignal) =>
+    galleryRequest<GalleryJob>("/process", { ids, model }, signal),
   summary: (ids: string[], options: PromptOptions = {}, signal?: AbortSignal) =>
     galleryRequest<GallerySummary>("/summary", { ids, options }, signal),
   export: (request: GalleryExportRequest, signal?: AbortSignal) =>

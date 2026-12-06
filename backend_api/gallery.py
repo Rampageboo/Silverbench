@@ -59,9 +59,9 @@ def _capabilities(library: GalleryLibrary) -> dict:
 
 
 def _rules(library: GalleryLibrary) -> dict:
-    from backend.gallery_prompts import load_rules
-    settings = library.get_settings()
-    return settings["rules"] if isinstance(settings.get("rules"), dict) else load_rules()
+    from backend.gallery_prompts import gallery_rules
+
+    return gallery_rules(library.get_settings())
 
 
 def _with_prompts(library: GalleryLibrary, asset: dict, options: dict | None = None) -> dict:

@@ -415,6 +415,11 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   const capabilities = status?.capabilities;
   const wd = capabilities?.adapters?.wd_onnx ?? capabilities?.adapters?.wd;
   const wdReady = Boolean(wd?.ready);
+  const selectedPixai = capabilities?.pixaiVersion === "v0.9" ? "pixai_v09" : "pixai_v10";
+  const pixaiReady = Boolean(capabilities?.adapters?.[selectedPixai]?.ready);
+  const datasetReady = Boolean(capabilities?.adapters?.dataset_wd?.ready && pixaiReady);
+  const manualModel = datasetReady ? "dataset" : pixaiReady ? selectedPixai : "wd";
+  const manualTaggers = datasetReady ? "WD + PixAI" : pixaiReady ? "PixAI" : "WD";
   const wdBlockers = wd?.blockers?.length
     ? wd.blockers.join("; ")
     : "WD tagger not ready (model path, onnxruntime-gpu or CUDA not set up)";
@@ -440,8 +445,8 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
 
   async function processSelected() {
     try {
-      await galleryApi.process(selectedIds);
-      showToast(`Queued WD tagging for ${selectedIds.length} images`);
+      await galleryApi.process(selectedIds, manualModel);
+      showToast(`Queued ${manualTaggers} tagging for ${selectedIds.length} images`);
       statusState.refresh();
     } catch (err) {
       showToast(errorText(err), { variant: "error" });
@@ -699,10 +704,10 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
                 type="button"
                 className="ui-btn--sm"
                 onClick={() => void processSelected()}
-                disabled={!wdReady}
-                title={wdReady ? undefined : wdBlockers}
+                disabled={!wdReady && !pixaiReady}
+                title={wdReady || pixaiReady ? undefined : wdBlockers}
               >
-                <IconSparkle size={14} /> Tag
+                <IconSparkle size={14} /> {manualTaggers}
               </button> : null}
               {!loraStage || loraStage === "lora-train" ? <button
                 type="button"

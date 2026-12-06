@@ -12,10 +12,16 @@ import math
 import re
 from collections import Counter
 from pathlib import Path
+from backend.gallery_inference import (
+    PIXAI_ADAPTERS, PIXAI_DEFAULT_VERSION, PIXAI_MODEL_ID, PIXAI_V10_MODEL_ID, PIXAI_V10_THRESHOLDS,
+    RATING_NAMES, WD_MODEL_ID,
+)
 
 DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "config" / "gallery_rules.json"
-_CATEGORIES = {"quality", "rating", "count", "character", "copyright", "artist", "general"}
+_LEGACY_ORDER = ["quality", "rating", "count", "character", "copyright", "artist", "general"]
+_CATEGORIES = set(_LEGACY_ORDER) | {"style", "meta"}
 _CATEGORY_IDS = {0: "general", 1: "artist", 3: "copyright", 4: "character", 9: "rating"}
+_ROLE_CATEGORIES = {"general", "count", "character"}
 
 
 def _key(value):
@@ -40,8 +46,10 @@ def _validate_rules(rules):
             raise ValueError(f"Unknown tag category: {category}")
     for field in ("fixedFeatures", "outfitFeatures", "removeTags", "categoryOrder"):
         _strings(rules.get(field, []), f"rules.{field}")
-    if "categoryOrder" in rules and (len(rules["categoryOrder"]) != len(_CATEGORIES) or set(rules["categoryOrder"]) != _CATEGORIES):
-        raise ValueError("rules.categoryOrder must contain each supported category once")
+    if "categoryOrder" in rules:
+        order = rules["categoryOrder"]
+        if len(order) != len(set(order)) or not set(_LEGACY_ORDER) <= set(order) <= _CATEGORIES:
+            raise ValueError("rules.categoryOrder must contain the standard categories without duplicates")
     for field in ("quality", "negative"):
         value = rules.get(field, {})
         if not isinstance(value, dict):
@@ -80,6 +88,14 @@ def load_rules(path=None):
     return _validate_rules(value)
 
 
+def gallery_rules(settings):
+    rules = dict(settings["rules"]) if isinstance(settings.get("rules"), dict) else load_rules()
+    for field in ("pixaiVersion", "modelThresholds", "pixaiUniqueGeneral", "trainingRating"):
+        if field in settings:
+            rules[field] = settings[field]
+    return rules
+
+
 def _probability(value, field):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
         raise ValueError(f"{field} must be a finite number between 0 and 1")
@@ -107,7 +123,43 @@ def _options(options, rules):
         field = category + "Threshold"
         result.setdefault(field, rules.get("thresholds", {}).get(result["mode"], {}).get(category, defaults[result["mode"]][category]))
         result[field] = _probability(result[field], field)
+    for field, default in (("pixaiVersion", PIXAI_DEFAULT_VERSION), ("modelThresholds", {}),
+                           ("pixaiUniqueGeneral", True), ("trainingRating", "all")):
+        result.setdefault(field, rules.get(field, default))
+    if result["pixaiVersion"] not in PIXAI_ADAPTERS:
+        raise ValueError("pixaiVersion must be v0.9 or v1.0")
+    if type(result["pixaiUniqueGeneral"]) is not bool:
+        raise ValueError("pixaiUniqueGeneral must be true or false")
+    if result["trainingRating"] not in ("all", "safe"):
+        raise ValueError("trainingRating must be all or safe")
+    table = result["modelThresholds"]
+    if not isinstance(table, dict):
+        raise ValueError("modelThresholds must map model IDs to mode/category thresholds")
+    for model, modes in table.items():
+        if not isinstance(model, str) or not isinstance(modes, dict):
+            raise ValueError("modelThresholds must map model IDs to objects")
+        for mode, categories in modes.items():
+            if mode not in ("prompt", "train") or not isinstance(categories, dict):
+                raise ValueError("modelThresholds must contain prompt/train objects")
+            for category, value in categories.items():
+                if category not in _CATEGORIES:
+                    raise ValueError(f"Unknown threshold category: {category}")
+                _probability(value, f"{model} {mode} {category} threshold")
     return result
+
+
+def _threshold(options, model, category):
+    category = "general" if category == "count" else category
+    custom = options["modelThresholds"].get(model, {}).get(options["mode"], {})
+    fallback = options["characterThreshold"] if category == "character" else options["generalThreshold"]
+    default = PIXAI_V10_THRESHOLDS.get(category, fallback) if model == PIXAI_V10_MODEL_ID else fallback
+    return custom.get(category, default)
+
+
+def _active_pixai(model_tags, options):
+    preferred = PIXAI_ADAPTERS[options["pixaiVersion"]][1]
+    alternate = PIXAI_V10_MODEL_ID if preferred == PIXAI_MODEL_ID else PIXAI_MODEL_ID
+    return preferred if model_tags.get(preferred) else alternate if model_tags.get(alternate) else None
 
 
 def _split_tags(text):
@@ -211,11 +263,13 @@ def _collect(record, options, rules, warnings):
     if not isinstance(model_tags, dict):
         raise ValueError("record.modelTags must be an object")
     model_names = []
+    active_pixai = _active_pixai(model_tags, options)
     for model, payload in model_tags.items():
         values = _model_entries(payload)
         if not values:
             continue
-        model_names.append(model)
+        if model not in (PIXAI_MODEL_ID, PIXAI_V10_MODEL_ID) or model == active_pixai:
+            model_names.append(model)
         seen = set()
         for tag in values:
             if not isinstance(tag, dict):
@@ -225,13 +279,15 @@ def _collect(record, options, rules, warnings):
                 raise ValueError("Model tag name must be a string")
             # PixAI v0.9 has one unlabeled output. Preserve its score in
             # modelTags, but it cannot be selected as a prompt token.
-            if not name and model == "pixai-labs/pixai-tagger-v0.9":
+            if not name and model == PIXAI_MODEL_ID:
                 continue
             if _key(name) in seen:
                 raise ValueError(f"Duplicate tag in model {model}: {name}")
             seen.add(_key(name))
             score = _probability(tag.get("probability", tag.get("score")), f"{model}/{name} probability")
             add(name, tag.get("category"), str(model), score)
+    if active_pixai in model_names and WD_MODEL_ID in model_names:
+        model_names = [WD_MODEL_ID, active_pixai]
     if options["mode"] == "train" and model_names and len(model_names) < 2:
         warnings.append("training_intersection_requires_two_models: only one tagger has results")
     removed = {_key(x) for x in rules.get("removeTags", []) + options.get("removeTags", [])}
@@ -245,26 +301,55 @@ def _collect(record, options, rules, warnings):
         if positive:
             warnings.append("training_metadata_categories_require_review: original prompt tokens have no guaranteed semantic categories; unclassified artist/identity prose cannot be safely removed automatically")
     for entry in entries:
-        threshold = options["characterThreshold"] if entry["category"] == "character" else options["generalThreshold"]
-        scores = entry["probabilities"]
-        inferred = any(v >= threshold for v in scores.values())
+        scores = {model: entry["probabilities"][model] for model in model_names if model in entry["probabilities"]}
+        source_categories = entry["categorySources"]
+        category = source_categories.get(active_pixai)
+        if category not in (None, "general", "unspecified"):
+            entry["category"] = category
+        elif entry["category"] in ("style", "meta") and not any(source_categories.get(model) == entry["category"] for model in model_names):
+            entry["category"] = "general"
+        passed = {model for model, score in scores.items()
+                  if score >= _threshold(options, model, source_categories.get(model) if source_categories.get(model) in _CATEGORIES else entry["category"])}
+        inferred = bool(passed)
         if options["mode"] == "train":
-            inferred = len(model_names) >= 2 and all(scores.get(str(model), -1) >= threshold for model in model_names)
+            inferred = len(model_names) >= 2 and len(passed) == len(model_names)
+            if (not inferred and options["pixaiUniqueGeneral"] and active_pixai == PIXAI_V10_MODEL_ID
+                    and WD_MODEL_ID in model_names and WD_MODEL_ID not in scores
+                    and source_categories.get(active_pixai) == "general"):
+                inferred = active_pixai in passed and scores.get(active_pixai, 0) >= .50
         selected = entry["metadata"] or inferred
         if _key(entry["name"]) in removed:
             selected = False
         if options["mode"] == "train":
-            if entry["category"] == "quality":
+            if entry["category"] in ("quality", "rating"):
                 selected = False
-            if options["trainingKind"] == "character" and entry["category"] in ("character", "artist"):
+            if options["trainingKind"] == "character" and (
+                entry["category"] not in _ROLE_CATEGORIES
+                or (active_pixai != PIXAI_V10_MODEL_ID and entry["category"] == "character")
+            ):
                 selected = False
+        elif entry["category"] == "rating" and entry["name"] in RATING_NAMES:
+            selected = False
         entry["selected"] = bool(selected)
     inferred_ratings = [entry for entry in entries if entry["category"] == "rating" and entry["selected"] and not entry["metadata"]]
     if inferred_ratings:
         best = max(inferred_ratings, key=lambda entry: entry["probability"])
         for entry in inferred_ratings:
             entry["selected"] = entry is best
-    return entries, metadata
+    eligible = True
+    if options["mode"] == "train" and options["trainingRating"] == "safe":
+        classifier = next((model for model in (active_pixai, WD_MODEL_ID) if any(
+            entry["categorySources"].get(model) == "rating" for entry in entries)), None)
+        ratings = [(entry["probabilities"][classifier], RATING_NAMES.get(entry["name"], entry["name"]))
+                   for entry in entries if entry["categorySources"].get(classifier) == "rating"]
+        if ratings:
+            probability, rating = max(ratings)
+            eligible = rating in ("safe", "general") and probability >= _threshold(options, classifier, "rating")
+        else:
+            eligible = record.get("contentRating") in ("safe", "general")
+        if not eligible:
+            warnings.append("training_rating_filtered: image did not meet the safe rating requirement")
+    return entries, metadata, eligible
 
 
 def _format_tag(name, category, target, rules):
@@ -278,7 +363,7 @@ def _format_tag(name, category, target, rules):
     if target == "noobai":
         return re.sub(r"(?<!\\)([()])", r"\\\1", name)
     name = _key(name)
-    return "@" + name.lstrip("@") if category == "artist" else name
+    return "@" + name.lstrip("@") if category in ("artist", "style") else name
 
 
 def _edited(edits, target, field):
@@ -338,7 +423,7 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
     rules = load_rules() if rules is None else _validate_rules(copy.deepcopy(rules))
     options = _options(options, rules)
     warnings = []
-    tags, metadata = _collect(record, options, rules, warnings)
+    tags, metadata, eligible = _collect(record, options, rules, warnings)
     edits = record.get("userEdits", {})
     if edits is None:
         edits = {}
@@ -346,9 +431,14 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
         raise ValueError("record.userEdits must be an object")
     selected = [tag for tag in tags if tag["selected"]]
     caption = _caption(record, options, selected, rules, warnings)
-    order = rules.get("categoryOrder", ["quality", "rating", "count", "character", "copyright", "artist", "general"])
+    order = list(rules.get("categoryOrder", _LEGACY_ORDER))
+    if "style" not in order:
+        order.insert(order.index("artist") + 1, "style")
+    if "meta" not in order:
+        order.append("meta")
     selected.sort(key=lambda t: order.index(t["category"]))
-    result = {"tags": tags, "warnings": warnings, "modelTags": copy.deepcopy(record.get("modelTags") or {}), "originalMetadata": copy.deepcopy(metadata)}
+    result = {"tags": tags, "warnings": warnings, "eligibleForTraining": eligible,
+              "modelTags": copy.deepcopy(record.get("modelTags") or {}), "originalMetadata": copy.deepcopy(metadata)}
     for target in ("noobai", "anima"):
         output_tags = list(selected)
         if options["mode"] == "prompt" and output_tags:
@@ -365,7 +455,7 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
         positive = ", ".join(dict.fromkeys(parts))
         if target == "anima" and caption:
             if options["captionStyle"] == "natural":
-                artists = [_format_tag(t["name"], "artist", target, rules) for t in output_tags if t["category"] == "artist"]
+                artists = [_format_tag(t["name"], "artist", target, rules) for t in output_tags if t["category"] in ("artist", "style")]
                 prefix = [x.strip() for x in (options["trigger"], options["outfitTrigger"]) if options["mode"] == "train" and x.strip()]
                 if options["mode"] == "train" and options["sourceTag"].strip():
                     prefix.append(options["sourceTag"].strip())
