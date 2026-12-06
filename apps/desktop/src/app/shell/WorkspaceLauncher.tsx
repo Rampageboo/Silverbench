@@ -7,6 +7,7 @@ import {
 import { workspaceClassSetupToClassesManifest } from "../../features/workspace/workspaceClassTaxonomy";
 import { errMessage } from "../../lib/errors";
 import { chooseDirectory } from "../../lib/tauri";
+import type { ToolTab } from "../../types/tools";
 import { useWorkspace } from "../useWorkspace";
 import { PendingFolderDialog } from "./PendingFolderDialog";
 
@@ -33,7 +34,15 @@ export function useWorkspaceLauncher() {
  * migrate) so the start page, the sidebar switcher and the command palette
  * share one flow.
  */
-export function WorkspaceLauncherProvider({ children }: { children: ReactNode }) {
+export function WorkspaceLauncherProvider({
+  children,
+  landingTab = "label",
+  allowWorkspaceDialogs = true
+}: {
+  children: ReactNode;
+  landingTab?: ToolTab;
+  allowWorkspaceDialogs?: boolean;
+}) {
   const { recentWorkspaces, forgetRecentWorkspace, openWorkspacePath, adoptWorkspace, setActiveTab } = useWorkspace();
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
@@ -42,9 +51,9 @@ export function WorkspaceLauncherProvider({ children }: { children: ReactNode })
     async (path: string) => {
       setError("");
       const opened = await openWorkspacePath(path);
-      if (opened?.kind === "workspace") setActiveTab("label");
+      if (opened?.kind === "workspace") void setActiveTab(landingTab);
     },
-    [openWorkspacePath, setActiveTab]
+    [landingTab, openWorkspacePath, setActiveTab]
   );
 
   const openFolder = useCallback(async () => {
@@ -72,9 +81,9 @@ export function WorkspaceLauncherProvider({ children }: { children: ReactNode })
       });
       await adoptWorkspace(await createWorkspaceFolder(root, classes));
       setCreating(false);
-      setActiveTab("label");
+      void setActiveTab(landingTab);
     },
-    [adoptWorkspace, setActiveTab]
+    [adoptWorkspace, landingTab, setActiveTab]
   );
 
   const value = useMemo<WorkspaceLauncherValue>(
@@ -93,7 +102,7 @@ export function WorkspaceLauncherProvider({ children }: { children: ReactNode })
     <WorkspaceLauncherContext.Provider value={value}>
       {children}
       <CreateWorkspaceDialog open={creating} onCreate={createWorkspace} onClose={() => setCreating(false)} />
-      <PendingFolderDialog />
+      {allowWorkspaceDialogs ? <PendingFolderDialog landingTab={landingTab === "mocap" ? "mocap" : "library"} /> : null}
     </WorkspaceLauncherContext.Provider>
   );
 }

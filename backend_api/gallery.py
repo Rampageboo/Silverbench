@@ -196,6 +196,12 @@ def start_character_dataset(payload: dict = Body(...)) -> dict:
     return _call(start, get_library(), payload)
 
 
+@router.post("/character-datasets/archive")
+def character_dataset_archive(payload: dict = Body(...)) -> dict:
+    from backend.gallery_dataset_archive import start
+    return _call(start, get_library(), payload)
+
+
 @router.post("/roots")
 def add_root(payload: dict = Body(...)) -> dict:
     path, source, recursive = payload.get("path"), payload.get("source", "local"), payload.get("recursive", True)

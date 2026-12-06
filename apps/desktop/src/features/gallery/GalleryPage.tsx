@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "../../components/useToast";
 import { aiRequest } from "../ai-review/aiApi";
 import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import type { LoraTab } from "../../types/tools";
 import {
   IconDownload,
   IconEye,
@@ -31,6 +32,7 @@ import {
 } from "./GalleryDialogs";
 import { CharacterRenderDialog } from "./CharacterRenderDialog";
 import { CharacterDatasetDialog } from "./CharacterDatasetDialog";
+import { DatasetArchiveDialog, type ArchiveOperation } from "./DatasetArchiveDialog";
 import { GalleryDetail } from "./GalleryDetail";
 import { GRID_GAP, GRID_PADDING, GalleryGrid } from "./GalleryGrid";
 import { GalleryNav, type GalleryFilters } from "./GalleryNav";
@@ -50,7 +52,7 @@ import { errorText, useAssetDetail, useAssetWindow, useGalleryStatus, usePromptP
 import { useVirtualGrid } from "../image-pool/virtualGrid";
 import "./gallery.css";
 
-type Props = { active?: boolean; onReady?: () => void; mode?: GalleryMode };
+type Props = { active?: boolean; onReady?: () => void; mode?: GalleryMode; loraStage?: LoraTab };
 
 const PREFS_KEY = "ywb.gallery.prefs";
 
@@ -78,6 +80,7 @@ type DialogState =
   | { kind: "rules" }
   | { kind: "character-render" }
   | { kind: "character-dataset" }
+  | { kind: "archive"; operation: ArchiveOperation }
   | { kind: "batch" }
   | { kind: "summary"; ids: string[]; options: PromptOptions }
   | { kind: "export"; ids: string[]; options: PromptOptions }
@@ -89,7 +92,7 @@ function isTypingTarget(target: EventTarget | null) {
   return tag === "input" || tag === "textarea" || tag === "select" || Boolean(element?.isContentEditable);
 }
 
-export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props) {
+export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStage }: Props) {
   const { showToast } = useToast();
   const [prefs, setPrefs] = useState<Prefs>(readPrefs);
   const mode = moduleMode ?? prefs.mode;
@@ -376,8 +379,8 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props)
       let missing = 0;
       const ids: string[] = [];
       for (let i = a; i <= b; i += 1) {
-        const item = dataRef.current.getItem(i);
-        if (item) ids.push(item.id);
+        const id = dataRef.current.getItem(i)?.id;
+        if (id) ids.push(id);
         else missing += 1;
       }
       setSelected((current) => new Set([...current, ...ids]));
@@ -560,11 +563,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props)
   const obscured = asset
     ? shouldObscure(asset.contentRating, prefs.revealAll) && !revealed.has(asset.id)
     : false;
+  const trainingRoot = status.roots.find((root) => root.id === filters.rootId && root.source === "Blender training renders");
+  const pageTitle = loraStage === "lora-labels" ? "标签" : loraStage === "lora-train" ? "LoRA 训练"
+    : loraStage === "lora" ? "图集" : moduleMode === "train" ? "LoRA 训练图集" : "Gallery";
 
   return (
     <div className="gal-page">
       <header className="gal-bar">
-        <h1 className="gal-bar__title">{moduleMode === "train" ? "LoRA 训练图集" : "Gallery"}</h1>
+        <h1 className="gal-bar__title">{pageTitle}</h1>
         <span className="gal-bar__count">{status.total} images</span>
         <label className="gal-search">
           <IconSearch size={14} />
@@ -596,17 +602,36 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props)
             Training mode
           </button>
         </div> : null}
-        <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "rules" })}>
-          <IconSliders size={14} /> Rules
-        </button>
-        {moduleMode !== "prompt" ? (
+        {!loraStage || loraStage === "lora-labels" ? (
+          <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "rules" })}>
+            <IconSliders size={14} /> {loraStage ? "标签规则" : "Rules"}
+          </button>
+        ) : null}
+        {loraStage === "lora-labels" && trainingRoot ? (
+          <button type="button" className="ui-btn--sm" onClick={() => void rescan(trainingRoot.id)}>
+            <IconSparkle size={14} /> 双模型打标
+          </button>
+        ) : null}
+        {loraStage === "lora" || (!loraStage && moduleMode !== "prompt") ? (
           <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "character-render" })}>
             角色渲染
           </button>
         ) : null}
-        {mode === "train" ? (
+        {loraStage === "lora" || (!loraStage && moduleMode === "train") ? (
           <button type="button" className="ui-btn--sm ui-btn--solid" onClick={() => setDialog({ kind: "character-dataset" })}>
             从角色文件夹生成训练集
+          </button>
+        ) : null}
+        {loraStage === "lora" ? (
+          <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "archive", operation: "restore" })}>
+            恢复数据集
+          </button>
+        ) : null}
+        {loraStage === "lora-train" ? (
+          <button type="button" className="ui-btn--sm ui-btn--solid" disabled={dirty || saving}
+            title={dirty ? "先保存标签编辑" : undefined}
+            onClick={() => setDialog({ kind: "archive", operation: "seal" })}>
+            封存数据集
           </button>
         ) : null}
         <span className="gal-bar__spacer" />
@@ -660,17 +685,17 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props)
                 Clear selection
               </button>
               <span className="gal-bar__spacer" />
-              <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "batch" })}>
+              {loraStage !== "lora-train" ? <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "batch" })}>
                 Organize
-              </button>
-              <button
+              </button> : null}
+              {loraStage !== "lora" ? <button
                 type="button"
                 className="ui-btn--sm"
                 onClick={() => setDialog({ kind: "summary", ids: selectedIds, options: promptOptions })}
               >
                 Summary
-              </button>
-              <button
+              </button> : null}
+              {!loraStage || (loraStage === "lora-labels" && !trainingRoot) ? <button
                 type="button"
                 className="ui-btn--sm"
                 onClick={() => void processSelected()}
@@ -678,14 +703,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props)
                 title={wdReady ? undefined : wdBlockers}
               >
                 <IconSparkle size={14} /> Tag
-              </button>
-              <button
+              </button> : null}
+              {!loraStage || loraStage === "lora-train" ? <button
                 type="button"
                 className="ui-btn--sm primary"
                 onClick={() => setDialog({ kind: "export", ids: selectedIds, options: promptOptions })}
               >
-                <IconDownload size={14} /> Export…
-              </button>
+                <IconDownload size={14} /> {loraStage ? "导出训练集…" : "Export…"}
+              </button> : null}
             </div>
           ) : (
             <div className="gal-selbar gal-selbar--idle">
@@ -700,30 +725,29 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props)
           )}
 
           {pageError ? (
-            <div className="ui-empty-state">
-              <strong>Could not load images</strong>
+            <div className="gal-page-load-error" role="alert">
+              <strong>Some images could not load</strong>
               <span>{errorText(pageError)}</span>
               <button type="button" onClick={() => setListToken((value) => value + 1)}>
                 <IconRefresh size={14} /> Retry
               </button>
             </div>
-          ) : (
-            <GalleryGrid
-              containerRef={containerRef}
-              grid={grid}
-              total={data.total}
-              getItem={data.getItem}
-              focusedId={focusedId}
-              selected={selected}
-              revealAll={prefs.revealAll}
-              revealed={revealed}
-              loading={data.loading}
-              empty={emptyState}
-              onFocus={focusTile}
-              onToggleSelect={toggleSelect}
-              onRangeSelect={rangeSelect}
-            />
-          )}
+          ) : null}
+          <GalleryGrid
+            containerRef={containerRef}
+            grid={grid}
+            total={data.total}
+            getItem={data.getItem}
+            focusedId={focusedId}
+            selected={selected}
+            revealAll={prefs.revealAll}
+            revealed={revealed}
+            loading={data.loading}
+            empty={emptyState}
+            onFocus={focusTile}
+            onToggleSelect={toggleSelect}
+            onRangeSelect={rangeSelect}
+          />
         </main>
 
         {asset && draft ? (
@@ -812,6 +836,10 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props)
           onChange={(rules) => setPrefs({ ...prefs, rules })}
           onClose={() => setDialog(null)}
         />
+      ) : null}
+      {dialog?.kind === "archive" ? (
+        <DatasetArchiveDialog operation={dialog.operation} dataset={trainingRoot?.path}
+          selected={selectedIds} options={promptOptions} onClose={() => setDialog(null)} />
       ) : null}
       {dialog?.kind === "batch" ? (
         <BatchEditDialog

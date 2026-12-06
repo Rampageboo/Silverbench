@@ -35,11 +35,8 @@ export type NavItem = {
 
 export type NavGroup = { id: string; label: string | null; items: NavItem[] };
 
-/**
- * Sidebar structure: tools grouped by pipeline stage, in the order data flows
- * through them. Every tool is one click away; there are no hub pages.
- */
-export const NAV_GROUPS: NavGroup[] = [
+/** Tool groups used to assemble each module sidebar. */
+const NAV_GROUPS: NavGroup[] = [
   {
     id: "gallery",
     label: null,
@@ -184,7 +181,7 @@ export const NAV_GROUPS: NavGroup[] = [
 ];
 
 /** Reachable from the command palette only. */
-export const SECONDARY_NAV_ITEMS: NavItem[] = [
+const SECONDARY_NAV_ITEMS: NavItem[] = [
   {
     id: "start",
     label: "Start page",
@@ -200,6 +197,99 @@ export const SECONDARY_NAV_ITEMS: NavItem[] = [
     keywords: "inbox assign export dataset 旧版分配"
   }
 ];
+
+export type WorkbenchModuleId = "gallery" | "lora" | "yolo" | "mocap";
+
+export type WorkbenchModule = {
+  id: WorkbenchModuleId;
+  label: string;
+  description: string;
+  icon: NavIcon;
+  landing: NavTarget;
+  groups: NavGroup[];
+  secondary: NavItem[];
+  workspace: boolean;
+};
+
+const galleryGroups = NAV_GROUPS.filter((group) => group.id === "gallery");
+const loraGallery: NavItem = {
+  id: "lora-gallery",
+  label: "图集",
+  icon: IconImages,
+  target: { tab: "lora" },
+  keywords: "lora character render caption dataset 角色渲染 训练图集"
+};
+const mocapGroup: NavGroup = {
+  id: "mocap",
+  label: null,
+  items: NAV_GROUPS.flatMap((group) => group.items).filter(
+    (item) => item.id === "mocap" || item.id === "video-capture"
+  )
+};
+export const YOLO_NAV_GROUPS = NAV_GROUPS.filter(
+  (group) => group.id !== "gallery" && group.id !== "automate"
+).map((group) => ({ ...group, items: group.items.filter((item) => item.id !== "mocap") }));
+
+export const MODULES: WorkbenchModule[] = [
+  {
+    id: "gallery",
+    label: "图库",
+    description: "浏览、筛选、标注与导出图片",
+    icon: IconGallery,
+    landing: { tab: "gallery" },
+    groups: galleryGroups,
+    secondary: [],
+    workspace: false
+  },
+  {
+    id: "lora",
+    label: "LoRA",
+    description: "角色渲染、训练图筛选与 Caption 导出",
+    icon: IconSparkle,
+    landing: loraGallery.target,
+    groups: [{
+      id: "lora",
+      label: null,
+      items: [
+        loraGallery,
+        { id: "lora-labels", label: "标签", icon: IconTag, target: { tab: "lora-labels" }, keywords: "caption 表情 标签 打标" },
+        { id: "lora-train", label: "LoRA 训练", icon: IconSparkle, target: { tab: "lora-train" }, keywords: "LoRA Anima NoobAI 训练 导出" }
+      ]
+    }],
+    secondary: [],
+    workspace: false
+  },
+  {
+    id: "yolo",
+    label: "YOLO",
+    description: "管理数据、标注、复核与训练",
+    icon: IconBox,
+    landing: { tab: "library" },
+    groups: YOLO_NAV_GROUPS,
+    secondary: [
+      ...SECONDARY_NAV_ITEMS,
+      ...NAV_GROUPS.filter((group) => group.id === "automate").flatMap((group) => group.items)
+    ],
+    workspace: true
+  },
+  {
+    id: "mocap",
+    label: "动捕",
+    description: "捕捉、回看、修正并导出动作",
+    icon: IconMotion,
+    landing: { tab: "mocap" },
+    groups: [mocapGroup],
+    secondary: [],
+    workspace: true
+  }
+];
+
+export function moduleAllowsTab(module: WorkbenchModule, tab: ToolTab) {
+  return (
+    module.groups.some((group) => group.items.some((item) => item.target.tab === tab)) ||
+    module.secondary.some((item) => item.target.tab === tab)
+  );
+}
 
 export function isNavItemActive(item: NavItem, activeTab: ToolTab, imageTab: ImageWorkspaceTab): boolean {
   if (item.target.tab !== activeTab) return false;

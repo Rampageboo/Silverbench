@@ -49,7 +49,11 @@ export function WorkspaceProvider({
   const [workspace, setWorkspace] = useState<api.WorkspacePayload | null>(null);
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>([]);
   const [pendingFolder, setPendingFolder] = useState<PendingFolder | null>(null);
-  const [activeTab, setActiveTab] = useState<ToolTab>("home");
+  const [activeTab, setActiveTabState] = useState<ToolTab>("home");
+  const setActiveTab = useCallback(async (tab: ToolTab) => {
+    setActiveTabState(tab);
+    return true;
+  }, []);
   const [imageWorkspaceTab, setImageWorkspaceTabState] = useState<ImageWorkspaceTab>("image-pool");
   const [poolLabelFocusFilename, setPoolLabelFocusFilename] = useState<string | null>(null);
   const [initPhase, setInitPhase] = useState<WorkspaceInitPhase>("idle");
@@ -182,7 +186,7 @@ export function WorkspaceProvider({
   }, [connected, openFolder, refreshRecent, showToast]);
 
   useEffect(() => {
-    if (!workspaceRoot || initPhase !== "ready" || activeTab === "home") return;
+    if (!workspaceRoot || initPhase !== "ready" || ["home", "gallery", "lora", "lora-labels", "lora-train"].includes(activeTab)) return;
     // Image-pool sub-tabs are saved by name ("yolo", "inbox") so restore reopens the same tool.
     const sessionTab = activeTab === "image-pool" ? imageWorkspaceTab : activeTab;
     saveActiveTabSession(workspaceRoot, sessionTab).catch(() => {

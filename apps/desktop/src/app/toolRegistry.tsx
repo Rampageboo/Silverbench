@@ -1,6 +1,6 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import type { ImageWorkspaceTab } from "../features/image-pool/imageWorkspaceMode";
-import { ALL_TOOLS, type ToolTab, type WorkbenchTool } from "../types/tools";
+import { ALL_TOOLS, type LoraTab, type ToolTab, type WorkbenchTool } from "../types/tools";
 
 export type ToolPageProps = {
   active: boolean;
@@ -8,6 +8,7 @@ export type ToolPageProps = {
   onReady?: () => void;
   imageWorkspaceTab: ImageWorkspaceTab;
   onImageWorkspaceStatus: (text: string) => void;
+  loraStage?: LoraTab;
 };
 
 export type WorkbenchToolDefinition = WorkbenchTool & {
@@ -43,7 +44,16 @@ const UiOrchestratorTool = lazy(async () => {
 const GalleryTool = lazy(async () => {
   const { GalleryPage } = await import("../features/gallery/GalleryPage");
   return {
-    default: (props: ToolPageProps) => <GalleryPage active={props.active} onReady={props.onReady} />
+    default: (props: ToolPageProps) => <GalleryPage active={props.active} onReady={props.onReady} mode="prompt" />
+  };
+});
+
+const LoraTool = lazy(async () => {
+  const { GalleryPage } = await import("../features/gallery/GalleryPage");
+  return {
+    default: (props: ToolPageProps) => (
+      <GalleryPage active={props.active} onReady={props.onReady} mode="train" loraStage={props.loraStage ?? "lora"} />
+    )
   };
 });
 
@@ -119,6 +129,9 @@ const TOOL_COMPONENTS: Record<ToolTab, WorkbenchToolDefinition["component"]> = {
   orchestrate: UiOrchestratorTool,
   classes: ClassesTool,
   gallery: GalleryTool,
+  lora: LoraTool,
+  "lora-labels": LoraTool,
+  "lora-train": LoraTool,
   // Tool pages
   "video-capture": VideoCaptureTool,
   mocap: MocapTool,

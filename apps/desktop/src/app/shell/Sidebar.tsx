@@ -4,10 +4,13 @@ import { UpdateStatus } from "../../features/update/AppUpdate";
 import type { ImageWorkspaceTab } from "../../features/image-pool/imageWorkspaceMode";
 import type { ToolTab } from "../../types/tools";
 import { IconMic, IconSearch, IconSettings, IconSidebar } from "../../ui/icons";
-import { NAV_GROUPS, isNavItemActive, type NavItem } from "../navigation";
+import { isNavItemActive, type NavItem, type WorkbenchModule, type WorkbenchModuleId } from "../navigation";
+import { ModuleSwitcher } from "./ModuleSwitcher";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 type SidebarProps = {
+  module: WorkbenchModule;
+  onSwitchModule: (id: WorkbenchModuleId) => void;
   collapsed: boolean;
   onToggleCollapsed: () => void;
   activeTab: ToolTab;
@@ -28,6 +31,8 @@ function badgeText(count: number) {
 }
 
 export function Sidebar({
+  module,
+  onSwitchModule,
   collapsed,
   onToggleCollapsed,
   activeTab,
@@ -65,7 +70,8 @@ export function Sidebar({
         </button>
       </div>
 
-      <WorkspaceSwitcher collapsed={collapsed} />
+      <ModuleSwitcher module={module} collapsed={collapsed} onSelect={onSwitchModule} />
+      {module.workspace ? <WorkspaceSwitcher collapsed={collapsed} /> : null}
 
       <button
         type="button"
@@ -83,7 +89,7 @@ export function Sidebar({
       </button>
 
       <div className="shell-nav">
-        {NAV_GROUPS.map((group) => (
+        {module.groups.map((group) => (
           <div key={group.id} className="shell-nav__group">
             {group.label ? (
               collapsed ? (

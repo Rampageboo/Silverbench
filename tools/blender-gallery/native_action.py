@@ -203,6 +203,14 @@ class NativeActionRenderer:
         camera.rotation_euler = rotation.to_euler()
         return center
 
+    def expression_state(self):
+        return {
+            obj.name: {key.name: float(key.value) for key in obj.data.shape_keys.key_blocks
+                       if key != obj.data.shape_keys.reference_key and key.value != 0}
+            for obj in sorted(self.meshes, key=lambda mesh: mesh.name)
+            if obj.data.shape_keys
+        }
+
     def prepare_shot(self, frame, rule, seed):
         if not self.frame_range[0] <= frame <= self.frame_range[1] + 1e-4:
             raise ValueError(f"Frame {frame} is outside Action range {self.frame_range}")
@@ -227,6 +235,7 @@ class NativeActionRenderer:
             "size": rule["size"], "yaw": yaw, "yaw_offset": yaw_offset, "pitch": pitch, "lens": rule["lens"],
             "camera_location": list(self.camera.location), "framing_anchor": list(center),
             "lighting": lighting, "expression": "from action",
+            "expressionState": self.expression_state(),
             "rendered_parts": {name: not obj.hide_render for name, obj in self.part_objects.items()},
             "tags": [rule.get("part", rule["framing"]), direction_tag],
         }

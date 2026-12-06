@@ -8,7 +8,7 @@ import {
   type ExportResult,
   type WorkspaceSnapshot
 } from "../../api";
-import { NAV_GROUPS, type NavItem } from "../../app/navigation";
+import { YOLO_NAV_GROUPS, type NavItem } from "../../app/navigation";
 import { workspaceDisplayName } from "../../workspace/layout";
 import { useWorkspace } from "../../app/useWorkspace";
 import { IconChevronRight, IconLayers } from "../../ui/icons";
@@ -239,7 +239,7 @@ export function LibraryPage({ onReady }: Props) {
     setActiveTab(item.target.tab);
   }
 
-  const stages = NAV_GROUPS.filter((group) => STAGE_IDS.has(group.id));
+  const stages = YOLO_NAV_GROUPS.filter((group) => STAGE_IDS.has(group.id));
 
   return (
     <div className="ui-page">

@@ -100,7 +100,7 @@ function MigrationBody({ folder }: { folder: Extract<PendingFolder, { kind: "leg
 }
 
 /** Resolves a folder that opened as something other than a workspace. */
-export function PendingFolderDialog() {
+export function PendingFolderDialog({ landingTab = "library" }: { landingTab?: "library" | "mocap" }) {
   const { pendingFolder, dismissPendingFolder, adoptWorkspace, setActiveTab } = useWorkspace();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -118,7 +118,7 @@ export function PendingFolderDialog() {
     setError("");
     try {
       await adoptWorkspace(await action());
-      setActiveTab("library");
+      void setActiveTab(landingTab);
     } catch (err) {
       setError(errMessage(err));
       setBusy(false);

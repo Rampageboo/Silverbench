@@ -1,5 +1,6 @@
 /** Primary navigation tabs visible in the redesigned sidebar. */
-export type PrimaryTab = "home" | "gallery" | "library" | "classes" | "label" | "orchestrate";
+export type LoraTab = "lora" | "lora-labels" | "lora-train";
+export type PrimaryTab = "home" | "gallery" | LoraTab | "library" | "classes" | "label" | "orchestrate";
 
 /** Tool pages reached from the sidebar groups and the command palette. */
 export type ToolPageTab =
@@ -48,6 +49,27 @@ export const PRIMARY_NAV_TOOLS: readonly WorkbenchTool[] = [
     heavy: true,
     requiresWorkspace: false,
     navPrimary: true
+  },
+  {
+    tab: "lora",
+    label: "LoRA",
+    group: "primary",
+    keepAlive: true,
+    heavy: true,
+    requiresWorkspace: false,
+    navPrimary: true
+  },
+  {
+    tab: "lora-labels",
+    label: "标签",
+    group: "primary",
+    keepAlive: true
+  },
+  {
+    tab: "lora-train",
+    label: "LoRA 训练",
+    group: "primary",
+    keepAlive: true
   },
   {
     tab: "library",

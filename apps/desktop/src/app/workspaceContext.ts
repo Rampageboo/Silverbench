@@ -23,7 +23,7 @@ export type WorkspaceContextValue = {
   pendingFolder: PendingFolder | null;
   dismissPendingFolder: () => void;
   activeTab: ToolTab;
-  setActiveTab: (tab: ToolTab) => void;
+  setActiveTab: (tab: ToolTab) => Promise<boolean>;
   imageWorkspaceTab: ImageWorkspaceTab;
   setImageWorkspaceTab: (tab: ImageWorkspaceTab) => void;
   openBoxLabel: (item: api.ImagePoolItem) => void;
