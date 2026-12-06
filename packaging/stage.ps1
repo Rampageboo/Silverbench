@@ -25,6 +25,7 @@ function Copy-Tree($from, $to) {
 
 Copy-Tree "backend" "backend"
 Copy-Tree "backend_api" "backend_api"
+Copy-Tree "tools\blender-gallery" "tools\blender-gallery"
 Copy-Tree "yoloworkbench_mcp" "yoloworkbench_mcp"
 New-Item -ItemType Directory -Force (Join-Path $app "apps\desktop"), (Join-Path $app "packaging") | Out-Null
 Copy-Item (Join-Path $repo "apps\desktop\backend.config.json") (Join-Path $app "apps\desktop\")

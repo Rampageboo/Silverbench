@@ -28,7 +28,9 @@ MAX_EXPORT = 10000
 # Reverse inference is for images whose generation metadata is gone. Two stages:
 # model tags (local WD tagger) and control maps (preprocessors on the user's ComfyUI).
 _NO_METADATA = "a.has_metadata=0"
-_NEEDS_TAGS = "a.model_tags='{}'"
+_NEEDS_TAGS = """a.model_tags='{}' AND NOT EXISTS (
+    SELECT 1 FROM paths p JOIN roots r ON r.id=p.root_id
+    WHERE p.asset_id=a.id AND p.missing=0 AND r.source='Blender training renders')"""
 _NEEDS_CONTROLS = "NOT EXISTS (SELECT 1 FROM controls c WHERE c.asset_id=a.id)"
 DEFAULT_CONTROL_KINDS = ("pose", "depth", "lineart")
 MAX_PIXELS = 100_000_000
@@ -63,6 +65,22 @@ def _hand_over_gpu() -> None:
 
 class GalleryError(ValueError):
     """An actionable invalid request, suitable for a desktop API error."""
+
+
+TRAINING_RENDER_SOURCE = "Blender training renders"
+
+
+def _rendered_training_caption(path: Path, digest: str) -> str:
+    sidecar = path.with_suffix(".json")
+    try:
+        with sidecar.open(encoding="utf-8") as handle:
+            entry = json.loads(handle.read(1024 * 1024))
+    except (ValueError, UnicodeError, FileNotFoundError):
+        return ""
+    if not isinstance(entry, dict) or entry.get("sha256") != digest:
+        return ""
+    caption = entry.get("caption")
+    return caption if isinstance(caption, str) and len(caption) <= 100000 else ""
 
 
 class GalleryLibrary:
@@ -252,11 +270,12 @@ class GalleryLibrary:
                 raise KeyError(job_id)
             status = row["status"]
             target = {"pause": "paused", "resume": "queued", "cancel": "cancelled"}[action]
-            if status in ("completed", "cancelled", "failed"):
+            retry_dataset_tags = row["type"] == "dataset-tags" and status == "failed" and action == "resume"
+            if status in ("completed", "cancelled", "failed") and not retry_dataset_tags:
                 if action == "cancel" and status == "cancelled":
                     return self._job(row)
                 raise GalleryError(f"This job is {status}; start a new scan to retry it.")
-            if action == "resume" and status != "paused":
+            if action == "resume" and status != "paused" and not retry_dataset_tags:
                 return self._job(row)
             db.execute("UPDATE jobs SET status=?,modified_at=? WHERE id=?", (target, _now(), job_id))
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -288,6 +307,8 @@ class GalleryLibrary:
                 if row:
                     if row["type"] == "wd":
                         self._run_process_job(row["id"])
+                    elif row["type"] == "dataset-tags":
+                        self._run_dataset_tag_job(row["id"])
                     elif row["type"] == "control":
                         self._run_control_job(row["id"])
                     else:
@@ -379,7 +400,16 @@ class GalleryLibrary:
                 progress["completedRoots"].append(root_id)
                 self._progress(job_id, progress)
             progress["currentPath"] = ""
-            self._progress(job_id, progress, "completed")
+            # Complete indexing and enqueue the dependent jobs atomically so
+            # closing the app cannot leave a completed scan without its tag job.
+            with self.connection() as db:
+                updated = db.execute(
+                    "UPDATE jobs SET status='completed',progress=?,modified_at=? WHERE id=? AND status='running'",
+                    (_json(progress), _now(), job_id),
+                )
+                if updated.rowcount:
+                    for root_id in progress["completedRoots"]:
+                        self._queue_dataset_tags(db, root_id)
         except Exception as error:
             progress["errors"] = [*progress["errors"], str(error)][-20:]
             self._progress(job_id, progress, "failed")
@@ -395,9 +425,20 @@ class GalleryLibrary:
     @staticmethod
     def _search_text(record: dict) -> str:
         metadata = record.get("metadata", {})
+        model_tags = []
+        for result in record.get("modelTags", {}).values():
+            if not isinstance(result, dict) or not result.get("runtimeVerified") or not isinstance(result.get("tags"), list):
+                model_tags.append(_json(result))
+                continue
+            model_tags.extend(
+                tag["name"] for tag in result["tags"]
+                if isinstance(tag, dict) and isinstance(tag.get("name"), str)
+                and isinstance(tag.get("probability"), (int, float))
+                and tag["probability"] >= (.75 if tag.get("category") == "character" else .30)
+            )
         return " ".join([record.get("filename", ""), metadata.get("positive", ""), metadata.get("negative", ""),
                          metadata.get("model", ""), record.get("notes", ""), record.get("collection", ""),
-                         *record.get("personalTags", []), record.get("caption", ""), _json(record.get("modelTags", {}))])
+                         *record.get("personalTags", []), record.get("caption", ""), *model_tags])
 
     def _set_search(self, db: sqlite3.Connection, asset_id: str, text: str) -> None:
         db.execute("UPDATE assets SET search_text=? WHERE id=?", (text, asset_id))
@@ -429,12 +470,17 @@ class GalleryLibrary:
             raise GalleryError("File changed during scanning; scan again when its writer finishes.")
         stamp = _now()
         with self.connection() as db:
-            exists = db.execute("SELECT id FROM assets WHERE id=?", (asset_id,)).fetchone()
+            source = db.execute("SELECT source FROM roots WHERE id=?", (root_id,)).fetchone()
+            caption = _rendered_training_caption(path, asset_id) if source and source["source"] == TRAINING_RENDER_SOURCE else ""
+            exists = db.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
             if not exists:
                 brief = {k: metadata.get(k) for k in ("format", "source", "model")}
-                db.execute("INSERT INTO assets(id,filename,width,height,format,metadata,metadata_brief,created_at,modified_at,has_metadata) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                           (asset_id, path.name, width, height, image_format, _json(metadata), _json(brief), stamp, stamp, int(metadata["source"] == "metadata")))
-                self._set_search(db, asset_id, self._search_text({"filename": path.name, "metadata": metadata}))
+                db.execute("INSERT INTO assets(id,filename,width,height,format,metadata,metadata_brief,created_at,modified_at,has_metadata,caption) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           (asset_id, path.name, width, height, image_format, _json(metadata), _json(brief), stamp, stamp, int(metadata["source"] == "metadata"), caption))
+                self._set_search(db, asset_id, self._search_text({"filename": path.name, "metadata": metadata, "caption": caption}))
+            elif caption and not exists["caption"]:
+                db.execute("UPDATE assets SET caption=?,modified_at=? WHERE id=?", (caption, stamp, asset_id))
+                self._set_search(db, asset_id, self._search_text(self._record(db, exists) | {"caption": caption}))
             db.execute("INSERT INTO paths VALUES (?,?,?,?,?,?,0) ON CONFLICT(path) DO UPDATE SET asset_id=excluded.asset_id,root_id=excluded.root_id,size=excluded.size,mtime_ns=excluded.mtime_ns,seen_job=excluded.seen_job,missing=0",
                        (str(path), asset_id, root_id, after.st_size, after.st_mtime_ns, job_id))
         return "imported"
@@ -803,7 +849,7 @@ class GalleryLibrary:
         from backend.gallery_inference import get_capabilities
 
         if model != "wd":
-            raise GalleryError("Only the optional local WD adapter is implemented. PixAI and captions are unavailable.")
+            raise GalleryError("Use WD for manual gallery tagging. PixAI runs in the post-render dataset job.")
         records = self.selected(ids)
         config = self.get_settings()
         adapter = get_capabilities(config=config).get("adapters", {}).get("wd_onnx", {})
@@ -824,7 +870,7 @@ class GalleryLibrary:
     def _store_inference(self, asset_id: str, result: dict) -> None:
         model_id = result.get("modelId")
         if not isinstance(model_id, str) or not model_id or not isinstance(result.get("tags"), list):
-            raise GalleryError("WD worker returned an invalid model identity or tag list.")
+            raise GalleryError("Tagger returned an invalid model identity or tag list.")
         with self.connection() as db:
             row = db.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
             if not row:
@@ -891,6 +937,89 @@ class GalleryLibrary:
             progress["currentPath"] = ""
             self._progress(job_id, progress, "failed" if progress["skipped"] and not progress["imported"] else "completed")
         except Exception as error:
+            progress["errors"] = [*progress["errors"], str(error)][-20:]
+            self._progress(job_id, progress, "failed")
+
+    def _queue_dataset_tags(self, db: sqlite3.Connection, root_id: str) -> None:
+        root = db.execute("SELECT source FROM roots WHERE id=?", (root_id,)).fetchone()
+        if not root or root["source"] != TRAINING_RENDER_SOURCE:
+            return
+        root_ids = _json([root_id])
+        if db.execute(
+            "SELECT 1 FROM jobs WHERE type='dataset-tags' AND root_ids=? AND status IN ('queued','running','paused')",
+            (root_ids,),
+        ).fetchone():
+            return
+        stamp = _now()
+        progress = {"scanned": 0, "imported": 0, "skipped": 0, "currentPath": "", "errors": []}
+        db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)",
+                   (uuid.uuid4().hex, root_ids, "queued", _json(progress), stamp, stamp, "dataset-tags", "{}"))
+
+    def _run_dataset_tag_job(self, job_id: str) -> None:
+        from backend.gallery_dataset_tagging import DatasetTagger, WD_MODEL_ID, settings_for_dataset
+        from backend.gallery_inference import PIXAI_MODEL_ID
+
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id=? AND status='running'", (job_id,)).fetchone()
+            if row is None:
+                return
+            root_id, = json.loads(row["root_ids"])
+            assets = db.execute(
+                "SELECT DISTINCT a.id, json_type(a.model_tags, ?) AS wd, json_type(a.model_tags, ?) AS pixai "
+                "FROM paths p JOIN assets a ON a.id=p.asset_id WHERE p.root_id=? AND p.missing=0 ORDER BY a.id",
+                (f'$."{WD_MODEL_ID}".tags', f'$."{PIXAI_MODEL_ID}".tags', root_id),
+            ).fetchall()
+        stages = [("wd_onnx", WD_MODEL_ID, "wd"), ("pixai", PIXAI_MODEL_ID, "pixai")]
+        total = len(assets) * len(stages)
+        reused = sum(asset[column] == "array" for _, _, column in stages for asset in assets)
+        progress = {"scanned": reused, "imported": reused, "skipped": 0, "total": total, "currentPath": "", "errors": []}
+
+        def running():
+            return self._running(job_id)
+
+        try:
+            self._progress(job_id, progress)
+            config = settings_for_dataset(self.get_settings())
+            for adapter, model_id, column in stages:
+                pending = [asset["id"] for asset in assets if asset[column] != "array"]
+                if not running():
+                    return
+                if not pending:
+                    continue
+                progress["model"] = model_id
+                self._progress(job_id, progress)
+                _hand_over_gpu()
+                tagger = DatasetTagger(adapter, config)
+                try:
+                    if tagger.reply(running) is None:
+                        return
+                    for asset_id in pending:
+                        if not running():
+                            return
+                        try:
+                            path = self.source_path(asset_id, verify_hash=True)
+                            progress["currentPath"] = str(path)
+                            self._progress(job_id, progress)
+                            result = tagger.predict(path, running)
+                            if result is None or not running():
+                                return
+                            if result.get("modelId") != model_id or not result.get("runtimeVerified"):
+                                raise GalleryError(f"Unexpected result from {model_id}.")
+                            self.source_path(asset_id, verify_hash=True)
+                            self._store_inference(asset_id, result)
+                            progress["imported"] += 1
+                        except (KeyError, GalleryError, OSError) as error:
+                            progress["skipped"] += 1
+                            progress["errors"] = [*progress["errors"], f"{asset_id}: {error}"][-20:]
+                        progress["scanned"] += 1
+                        self._progress(job_id, progress)
+                finally:
+                    tagger.close()
+            progress["currentPath"] = ""
+            self._progress(job_id, progress, "failed" if progress["skipped"] else "completed")
+        except Exception as error:
+            if isinstance(error, FileNotFoundError) or "No module named" in str(error):
+                error = GalleryError(f"{error} Run tools/blender-gallery/setup_taggers.ps1 on this computer to verify the tagger runtime.")
             progress["errors"] = [*progress["errors"], str(error)][-20:]
             self._progress(job_id, progress, "failed")
 

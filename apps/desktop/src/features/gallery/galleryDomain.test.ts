@@ -38,9 +38,12 @@ function job(partial: Partial<GalleryJob>): GalleryJob {
 }
 
 describe("shouldObscure", () => {
-  it("hides unknown and adult ratings by default, shows only general", () => {
-    expect(shouldObscure(null, false)).toBe(true);
+  it("shows unrated images and hides sensitive or adult ratings by default", () => {
+    expect(shouldObscure(null, false)).toBe(false);
+    expect(shouldObscure(undefined, false)).toBe(false);
+    expect(shouldObscure("", false)).toBe(false);
     expect(shouldObscure("sensitive", false)).toBe(true);
+    expect(shouldObscure("questionable", false)).toBe(true);
     expect(shouldObscure("explicit", false)).toBe(true);
     expect(shouldObscure("general", false)).toBe(false);
   });

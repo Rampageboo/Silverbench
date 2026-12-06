@@ -29,6 +29,8 @@ import {
   RulesDialog,
   SummaryDialog
 } from "./GalleryDialogs";
+import { CharacterRenderDialog } from "./CharacterRenderDialog";
+import { CharacterDatasetDialog } from "./CharacterDatasetDialog";
 import { GalleryDetail } from "./GalleryDetail";
 import { GRID_GAP, GRID_PADDING, GalleryGrid } from "./GalleryGrid";
 import { GalleryNav, type GalleryFilters } from "./GalleryNav";
@@ -48,7 +50,7 @@ import { errorText, useAssetDetail, useAssetWindow, useGalleryStatus, usePromptP
 import { useVirtualGrid } from "../image-pool/virtualGrid";
 import "./gallery.css";
 
-type Props = { active?: boolean; onReady?: () => void };
+type Props = { active?: boolean; onReady?: () => void; mode?: GalleryMode };
 
 const PREFS_KEY = "ywb.gallery.prefs";
 
@@ -74,6 +76,8 @@ type DialogState =
   | { kind: "add-root" }
   | { kind: "new-collection" }
   | { kind: "rules" }
+  | { kind: "character-render" }
+  | { kind: "character-dataset" }
   | { kind: "batch" }
   | { kind: "summary"; ids: string[]; options: PromptOptions }
   | { kind: "export"; ids: string[]; options: PromptOptions }
@@ -85,9 +89,11 @@ function isTypingTarget(target: EventTarget | null) {
   return tag === "input" || tag === "textarea" || tag === "select" || Boolean(element?.isContentEditable);
 }
 
-export function GalleryPage({ active = true, onReady }: Props) {
+export function GalleryPage({ active = true, onReady, mode: moduleMode }: Props) {
   const { showToast } = useToast();
   const [prefs, setPrefs] = useState<Prefs>(readPrefs);
+  const mode = moduleMode ?? prefs.mode;
+  const initialTrainingRoot = useRef(false);
   const statusState = useGalleryStatus(active);
   const { status } = statusState;
 
@@ -123,6 +129,13 @@ export function GalleryPage({ active = true, onReady }: Props) {
       // preference only
     }
   }, [prefs]);
+
+  useEffect(() => {
+    if (!active || moduleMode !== "train" || !status || initialTrainingRoot.current) return;
+    initialTrainingRoot.current = true;
+    const recentTraining = status.roots.filter((root) => root.source === "Blender training renders").at(-1);
+    if (recentTraining) setFilters((value) => value.rootId ? value : { ...value, rootId: recentTraining.id });
+  }, [active, moduleMode, status]);
 
   // The page is usable as soon as the status call answers (or fails visibly).
   useEffect(() => {
@@ -208,7 +221,7 @@ export function GalleryPage({ active = true, onReady }: Props) {
   }, [data, focus, pendingFocusIndex]);
 
   const { asset, setAsset, error: detailError } = useAssetDetail(focusedId, detailToken);
-  const promptOptions = useMemo(() => buildPromptOptions(prefs.mode, prefs.rules), [prefs.mode, prefs.rules]);
+  const promptOptions = useMemo(() => buildPromptOptions(mode, prefs.rules), [mode, prefs.rules]);
   const { prompts, error: previewError } = usePromptPreview(asset, promptOptions);
 
   const draft = asset ? (drafts[asset.id] ?? draftFromAsset(asset)) : null;
@@ -551,7 +564,7 @@ export function GalleryPage({ active = true, onReady }: Props) {
   return (
     <div className="gal-page">
       <header className="gal-bar">
-        <h1 className="gal-bar__title">Gallery</h1>
+        <h1 className="gal-bar__title">{moduleMode === "train" ? "LoRA 训练图集" : "Gallery"}</h1>
         <span className="gal-bar__count">{status.total} images</span>
         <label className="gal-search">
           <IconSearch size={14} />
@@ -565,7 +578,7 @@ export function GalleryPage({ active = true, onReady }: Props) {
             }}
           />
         </label>
-        <div className="ui-seg" role="radiogroup" aria-label="Mode">
+        {!moduleMode ? <div className="ui-seg" role="radiogroup" aria-label="Mode">
           <button
             type="button"
             aria-pressed={prefs.mode === "prompt"}
@@ -582,10 +595,20 @@ export function GalleryPage({ active = true, onReady }: Props) {
           >
             Training mode
           </button>
-        </div>
+        </div> : null}
         <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "rules" })}>
           <IconSliders size={14} /> Rules
         </button>
+        {moduleMode !== "prompt" ? (
+          <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "character-render" })}>
+            角色渲染
+          </button>
+        ) : null}
+        {mode === "train" ? (
+          <button type="button" className="ui-btn--sm ui-btn--solid" onClick={() => setDialog({ kind: "character-dataset" })}>
+            从角色文件夹生成训练集
+          </button>
+        ) : null}
         <span className="gal-bar__spacer" />
         <label className="gal-size" title="Thumbnail size">
           <input
@@ -602,11 +625,11 @@ export function GalleryPage({ active = true, onReady }: Props) {
           type="button"
           className={`ui-btn--sm${prefs.revealAll ? " gal-bar__reveal-on" : ""}`}
           onClick={() => setPrefs({ ...prefs, revealAll: !prefs.revealAll })}
-          title="Unrated and adult images are blurred by default"
+          title="Toggle blur for sensitive, questionable and explicit images"
           aria-pressed={prefs.revealAll}
         >
           {prefs.revealAll ? <IconEye size={14} /> : <IconEyeOff size={14} />}
-          {prefs.revealAll ? "Showing all ratings" : "Blurring unrated/adult"}
+          {prefs.revealAll ? "Showing all ratings" : "Blurring sensitive/adult"}
         </button>
       </header>
 
@@ -713,7 +736,7 @@ export function GalleryPage({ active = true, onReady }: Props) {
             dirty={dirty}
             saving={saving}
             saveError={saveError}
-            mode={prefs.mode}
+            mode={mode}
             collections={status.collections}
             obscured={obscured}
             onReveal={() => setRevealed((current) => new Set(current).add(asset.id))}
@@ -757,9 +780,34 @@ export function GalleryPage({ active = true, onReady }: Props) {
           }}
         />
       ) : null}
+      {dialog?.kind === "character-dataset" ? (
+        <CharacterDatasetDialog
+          onClose={() => setDialog(null)}
+          onAdded={(rootId, count) => {
+            setFilters({ rootId, collection: undefined, minRating: 0, hasMetadata: undefined, needsReverse: false });
+            setSearch("");
+            showToast(`${count} 张训练图已导出，正在入库`);
+            statusState.refresh();
+          }}
+        />
+      ) : null}
+      {dialog?.kind === "character-render" ? (
+        <CharacterRenderDialog
+          onClose={() => setDialog(null)}
+          onAdded={(rootId, count, review) => {
+            setFilters({ rootId, collection: undefined, minRating: 0, hasMetadata: undefined, needsReverse: false });
+            setSearch("");
+            showToast(count === undefined
+              ? (review ? `动作渲染完成，${review} 张待审` : "动作渲染完成，正在入库")
+              : `${count} 张训练图正在入库${review ? `，${review} 张待审` : ""}`);
+            if (count !== undefined) setDialog(null);
+            statusState.refresh();
+          }}
+        />
+      ) : null}
       {dialog?.kind === "rules" ? (
         <RulesDialog
-          mode={prefs.mode}
+          mode={mode}
           rules={prefs.rules}
           onChange={(rules) => setPrefs({ ...prefs, rules })}
           onClose={() => setDialog(null)}
@@ -784,7 +832,7 @@ export function GalleryPage({ active = true, onReady }: Props) {
       {dialog?.kind === "export" ? (
         <ExportDialog
           ids={dialog.ids}
-          mode={prefs.mode}
+          mode={mode}
           options={dialog.options}
           onClose={() => setDialog(null)}
         />

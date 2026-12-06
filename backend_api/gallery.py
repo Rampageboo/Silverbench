@@ -148,6 +148,54 @@ def save_settings(payload: dict = Body(...)) -> dict:
     return _call(get_library().save_settings, payload)
 
 
+@router.get("/character-renders")
+def character_render_options() -> dict:
+    from backend.gallery_character_render import options
+    return _call(options)
+
+
+@router.post("/character-renders")
+def character_render(payload: dict = Body(...)) -> dict:
+    from backend.gallery_character_render import render
+    return _call(render, get_library(), payload)
+
+
+@router.post("/character-renders/start")
+def start_character_render(payload: dict = Body(...)) -> dict:
+    from backend.gallery_character_render import start_job
+    return _call(start_job, get_library(), payload)
+
+
+@router.get("/character-renders/jobs/{job_id}")
+def character_render_job(job_id: str) -> dict:
+    from backend.gallery_character_render import job_status
+    return _call(job_status, job_id)
+
+
+@router.post("/character-renders/jobs/{job_id}/cancel")
+def cancel_character_render(job_id: str) -> dict:
+    from backend.gallery_character_render import cancel_job
+    return _call(cancel_job, job_id)
+
+
+@router.get("/character-renders/{render_id}/{action_id}/{filename}")
+def character_render_image(render_id: str, action_id: str, filename: str) -> FileResponse:
+    from backend.gallery_character_render import image_path
+    return FileResponse(_call(image_path, get_library(), render_id, action_id, filename), media_type="image/png")
+
+
+@router.post("/character-datasets/inspect")
+def inspect_character_dataset(payload: dict = Body(...)) -> dict:
+    from backend.gallery_character_dataset import inspect
+    return _call(inspect, get_library(), payload)
+
+
+@router.post("/character-datasets/start")
+def start_character_dataset(payload: dict = Body(...)) -> dict:
+    from backend.gallery_character_dataset import start
+    return _call(start, get_library(), payload)
+
+
 @router.post("/roots")
 def add_root(payload: dict = Body(...)) -> dict:
     path, source, recursive = payload.get("path"), payload.get("source", "local"), payload.get("recursive", True)

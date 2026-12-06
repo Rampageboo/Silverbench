@@ -1,0 +1,301 @@
+{
+  "model": ".原神/瓦雷莎/瓦雷莎.blend",
+  "native": {
+    "rig": "Avatar_Girl_Catalyst_Varesa.001",
+    "collection": "Character",
+    "facing_bones": [
+      "Bip001 L UpperArm",
+      "Bip001 R UpperArm"
+    ],
+    "head_bone": "Bip001 Head",
+    "bind_fbx_tracks": true,
+    "exclude_meshes": [
+      "EffectMesh"
+    ]
+  },
+  "seed": 42,
+  "camera_rules": {
+    "front-three-quarter": {
+      "framing": "full",
+      "size": [
+        832,
+        1216
+      ],
+      "yaw": [
+        24,
+        36
+      ],
+      "pitch": [
+        5,
+        12
+      ],
+      "lens": 50,
+      "label": "正斜全身"
+    },
+    "side-full": {
+      "framing": "full",
+      "size": [
+        832,
+        1216
+      ],
+      "yaw": [
+        78,
+        92
+      ],
+      "pitch": [
+        5,
+        13
+      ],
+      "lens": 50,
+      "label": "侧面全身"
+    },
+    "rear-three-quarter": {
+      "framing": "full",
+      "size": [
+        832,
+        1216
+      ],
+      "yaw": [
+        128,
+        146
+      ],
+      "pitch": [
+        5,
+        14
+      ],
+      "lens": 50,
+      "label": "后斜全身"
+    },
+    "face-detail": {
+      "framing": "closeup",
+      "part": "face",
+      "size": [
+        1024,
+        1024
+      ],
+      "yaw_reference": "head",
+      "yaw": [
+        -10,
+        10
+      ],
+      "pitch": [
+        0,
+        12
+      ],
+      "lens": 72,
+      "anchor_bones": [
+        "Bip001 Head",
+        "Bip001 Neck"
+      ],
+      "anchor_t": [
+        0.08,
+        0.16
+      ],
+      "frame_height": [
+        0.3,
+        0.34
+      ],
+      "z_offset": 0.024,
+      "label": "脸部特写"
+    },
+    "right-boot-detail": {
+      "framing": "closeup",
+      "part": "right boot",
+      "size": [
+        1024,
+        1024
+      ],
+      "yaw": [
+        -72,
+        -56
+      ],
+      "pitch": [
+        6,
+        18
+      ],
+      "lens": 72,
+      "anchor_bones": [
+        "Bip001 R Calf",
+        "Bip001 R Foot"
+      ],
+      "anchor_t": [
+        0.7,
+        0.88
+      ],
+      "frame_height": [
+        0.26,
+        0.32
+      ],
+      "z_offset": -0.016,
+      "label": "右靴特写"
+    },
+    "attack-hand-detail": {
+      "framing": "closeup",
+      "part": "right attack hand",
+      "size": [
+        1024,
+        1024
+      ],
+      "yaw": [
+        -72,
+        -56
+      ],
+      "pitch": [
+        12,
+        24
+      ],
+      "lens": 72,
+      "anchor_bones": [
+        "Bip001 R Forearm",
+        "Bip001 R Hand"
+      ],
+      "anchor_t": [
+        0.84,
+        0.95
+      ],
+      "frame_height": [
+        0.29,
+        0.34
+      ],
+      "label": "攻击手部特写"
+    },
+    "training-front-full": {
+      "framing": "full",
+      "size": [
+        832,
+        1216
+      ],
+      "yaw": [
+        -5,
+        5
+      ],
+      "pitch": [
+        9,
+        14
+      ],
+      "lens": 52,
+      "fill": 0.87,
+      "label": "训练正面全身"
+    }
+  },
+  "actions": [
+    {
+      "id": "attack",
+      "blender_action": "Avatar_Girl_Catalyst_Varesa.001|Ani_Avatar_Girl_Catalyst_Varesa_Attack_01|Base Layer",
+      "keyframes": [
+        12,
+        54
+      ],
+      "cameras": {
+        "front-three-quarter": {},
+        "side-full": {},
+        "face-detail": {
+          "frames": [
+            12
+          ]
+        },
+        "attack-hand-detail": {
+          "frames": [
+            54
+          ]
+        },
+        "training-front-full": {
+          "frames": [
+            12
+          ],
+          "pitch": [
+            23,
+            30
+          ]
+        }
+      },
+      "label": "攻击"
+    },
+    {
+      "id": "run",
+      "blender_action": "Avatar_Girl_Catalyst_Varesa.001|Ani_Avatar_Girl_Catalyst_Varesa_RunCycle|Base Layer",
+      "keyframes": [
+        12,
+        23
+      ],
+      "cameras": {
+        "front-three-quarter": {
+          "yaw": [
+            -48,
+            -32
+          ]
+        },
+        "rear-three-quarter": {},
+        "right-boot-detail": {},
+        "training-front-full": {
+          "frames": [
+            23
+          ]
+        },
+        "face-detail": {
+          "frames": [
+            23
+          ]
+        }
+      },
+      "label": "跑步"
+    }
+  ],
+  "label": "瓦雷莎",
+  "parts": {
+    "eye-mask": {
+      "label": "眼罩",
+      "objects": [
+        "Mask"
+      ],
+      "visible": true
+    }
+  },
+  "toon_shader": {
+    "preset": "normal lighting",
+    "face_mesh": "Face",
+    "unshaded_meshes": [
+      "Brow",
+      "Face_Eye",
+      "CommonEyeBlendShape",
+      "EyeStar"
+    ],
+    "outline_color": [
+      0.1,
+      0.065,
+      0.09
+    ]
+  },
+  "training_batch": {
+    "trigger": "sb_varesa",
+    "part": "eye-mask",
+    "mask_on": "wearing a red eye mask",
+    "mask_off": "eyes fully visible",
+    "shots": [
+      {
+        "action": "attack",
+        "frame": 12,
+        "camera": "training-front-full"
+      },
+      {
+        "action": "attack",
+        "frame": 12,
+        "camera": "face-detail"
+      },
+      {
+        "action": "run",
+        "frame": 23,
+        "camera": "training-front-full"
+      },
+      {
+        "action": "run",
+        "frame": 23,
+        "camera": "face-detail"
+      }
+    ],
+    "action_tags": {
+      "attack": "mid-air attack pose",
+      "run": "running"
+    }
+  }
+}

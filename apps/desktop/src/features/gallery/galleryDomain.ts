@@ -14,13 +14,11 @@ export type PromptField = "positive" | "negative";
 // ── Content rating ───────────────────────────────────────────────────────────
 
 /**
- * contentRating is the strongest inferred rating tag, or null when nothing was
- * inferred. It is not a calibrated safety verdict, so anything other than an
- * explicit "general" is treated as unknown-or-adult and hidden by default.
+ * Blur non-general rated images by default. Missing ratings are visible.
  */
 export function shouldObscure(contentRating: string | null | undefined, revealAll: boolean): boolean {
   if (revealAll) return false;
-  return contentRating !== "general";
+  return Boolean(contentRating) && contentRating !== "general";
 }
 
 export const CONTENT_RATING_LABELS: Record<string, string> = {
@@ -289,6 +287,7 @@ export const JOB_STATUS_LABELS: Record<GalleryJob["status"], string> = {
 export const JOB_TYPE_LABELS: Record<GalleryJob["type"], string> = {
   scan: "Scan",
   wd: "WD tagging",
+  "dataset-tags": "训练集打标 · WD + PixAI",
   control: "Control maps"
 };
 
@@ -307,6 +306,9 @@ export function jobsSignature(jobs: GalleryJob[], total: number) {
 /** Scans do not know their total up front; report counts, never an invented percentage. */
 export function jobProgressText(job: GalleryJob) {
   const p = job.progress ?? ({} as GalleryJob["progress"]);
+  if (job.type === "dataset-tags" && p.total !== undefined) {
+    return `${p.imported} / ${p.total} 个模型结果`;
+  }
   const parts = [`Processed ${p.processed ?? p.scanned ?? job.processed ?? 0}`];
   if (p.imported) parts.push(`New ${p.imported}`);
   if (p.skipped) parts.push(`Skipped ${p.skipped}`);

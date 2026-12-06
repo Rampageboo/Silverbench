@@ -1,0 +1,161 @@
+{
+  "model": ".绝区零MMD/蕾米埃尔/蕾米埃尔-白/蕾米埃尔-白.blend",
+  "toon": true,
+  "seed": 42,
+  "camera_rules": {
+    "front-full": {
+      "framing": "full",
+      "size": [
+        576,
+        768
+      ],
+      "yaw": [
+        -8,
+        8
+      ],
+      "pitch": [
+        0,
+        8
+      ],
+      "lens": 50
+    },
+    "oblique-full": {
+      "framing": "full",
+      "size": [
+        576,
+        768
+      ],
+      "yaw": [
+        32,
+        48
+      ],
+      "pitch": [
+        4,
+        12
+      ],
+      "lens": 50
+    },
+    "rear-full": {
+      "framing": "full",
+      "size": [
+        576,
+        768
+      ],
+      "yaw": [
+        148,
+        165
+      ],
+      "pitch": [
+        5,
+        15
+      ],
+      "lens": 50
+    },
+    "face-detail": {
+      "framing": "closeup",
+      "part": "face",
+      "size": [
+        640,
+        640
+      ],
+      "yaw_reference": "head",
+      "yaw": [
+        -12,
+        12
+      ],
+      "pitch": [
+        0,
+        8
+      ],
+      "lens": 70,
+      "anchor_bones": [
+        "頭",
+        "首"
+      ],
+      "anchor_t": [
+        0.05,
+        0.12
+      ],
+      "frame_height": [
+        0.32,
+        0.37
+      ],
+      "z_offset": 0.06
+    },
+    "sleeve-detail": {
+      "framing": "closeup",
+      "part": "left sleeve",
+      "size": [
+        640,
+        640
+      ],
+      "yaw": [
+        30,
+        50
+      ],
+      "pitch": [
+        7,
+        18
+      ],
+      "lens": 70,
+      "anchor_bones": [
+        "左ひじ",
+        "左手首"
+      ],
+      "anchor_t": [
+        0.45,
+        0.65
+      ],
+      "frame_height": [
+        0.23,
+        0.28
+      ]
+    }
+  },
+  "actions": [
+    {
+      "id": "baddie",
+      "motion": "tmp/_extracted/Baddie-IVE_by_若梦Romy/Baddie-IVE/Motion/Motion.vmd",
+      "keyframes": [
+        141,
+        225
+      ],
+      "cameras": {
+        "front-full": {},
+        "oblique-full": {},
+        "face-detail": {}
+      }
+    },
+    {
+      "id": "mantra",
+      "motion": "tmp/_extracted/Mantra_by_若梦Romy/Motion_Mantra_JaneDoe.vmd",
+      "keyframes": [
+        84,
+        228
+      ],
+      "cameras": {
+        "front-full": {
+          "pitch": [
+            8,
+            16
+          ]
+        },
+        "rear-full": {},
+        "sleeve-detail": {
+          "yaw": [
+            68,
+            84
+          ],
+          "pitch": [
+            10,
+            22
+          ],
+          "anchor_t": [
+            0.64,
+            0.78
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from backend.gallery_prompts import assemble_prompts, load_rules, summarize_records
-from backend.gallery_inference import get_capabilities
+from backend.gallery_inference import PIXAI_MODEL_ID, get_capabilities
 
 
 def tagged(*entries):
@@ -34,6 +34,16 @@ def test_union_intersection_and_thresholds_reuse_unfiltered_scores():
     assert moon["probabilities"] == {"wd": .40, "pixai": .20}
     assert training["modelTags"] == before["modelTags"]
     assert record == before
+
+
+def test_pixai_unlabeled_output_is_preserved_without_becoming_a_prompt_tag():
+    record = {"modelTags": {
+        "wd": tagged(("tree", "general", .50)),
+        PIXAI_MODEL_ID: tagged(("", "general", .99), ("tree", "general", .46)),
+    }}
+    result = assemble_prompts(record, {"mode": "train", "trigger": "subject"})
+    assert result["modelTags"] == record["modelTags"]
+    assert {tag["name"] for tag in result["tags"] if tag["selected"]} == {"tree"}
 
 
 def test_explicit_blank_and_per_target_edits_win_without_rewriting():
@@ -145,6 +155,8 @@ def test_readiness_never_claims_unconfigured_models_work(monkeypatch):
     assert result["runtimeVerified"] is False
     assert result["cpuFallback"] is False
     assert result["adapters"]["wd_onnx"]["ready"] is False
-    assert result["adapters"]["pixai"]["implemented"] is False
+    assert result["adapters"]["pixai"]["implemented"] is True
+    assert result["adapters"]["pixai"]["ready"] is False
+    assert result["adapters"]["pixai"]["runtimeVerified"] is False
     assert result["adapters"]["captioner"]["implemented"] is False
     assert "wdModelPath" in " ".join(result["adapters"]["wd_onnx"]["blockers"])

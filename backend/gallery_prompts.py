@@ -223,6 +223,10 @@ def _collect(record, options, rules, warnings):
             name = tag.get("name", tag.get("tag"))
             if not isinstance(name, str):
                 raise ValueError("Model tag name must be a string")
+            # PixAI v0.9 has one unlabeled output. Preserve its score in
+            # modelTags, but it cannot be selected as a prompt token.
+            if not name and model == "pixai-labs/pixai-tagger-v0.9":
+                continue
             if _key(name) in seen:
                 raise ValueError(f"Duplicate tag in model {model}: {name}")
             seen.add(_key(name))

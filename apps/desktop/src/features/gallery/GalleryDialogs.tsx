@@ -18,9 +18,9 @@ import {
 } from "./galleryDomain";
 import { errorText } from "./useGallery";
 
-const ROOT_SOURCES = ["ComfyUI output", "Downloads", "Training set", "Blender renders", "Other"];
+const ROOT_SOURCES = ["ComfyUI output", "Downloads", "Training set", "Blender renders", "Other", "Blender training renders"];
 
-function Dialog({
+export function Dialog({
   title,
   wide,
   onClose,
@@ -80,6 +80,7 @@ export function AddRootDialog({
   const [path, setPath] = useState("");
   const [source, setSource] = useState(ROOT_SOURCES[0]);
   const [recursive, setRecursive] = useState(true);
+  const isTrainingRender = source === "Blender training renders";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -87,7 +88,7 @@ export function AddRootDialog({
     setBusy(true);
     setError("");
     try {
-      const root = await galleryApi.addRoot({ path: path.trim(), source, recursive });
+      const root = await galleryApi.addRoot({ path: path.trim(), source, recursive: !isTrainingRender && recursive });
       onAdded(`Added ${root.path}, scanning`);
       onClose();
     } catch (err) {
@@ -129,7 +130,7 @@ export function AddRootDialog({
         </div>
       </div>
       <label className="gal-check">
-        <input type="checkbox" checked={recursive} onChange={(event) => setRecursive(event.target.checked)} />
+        <input type="checkbox" checked={!isTrainingRender && recursive} disabled={isTrainingRender} onChange={(event) => setRecursive(event.target.checked)} />
         Include subfolders
       </label>
       {error ? <div className="ui-error">{error}</div> : null}

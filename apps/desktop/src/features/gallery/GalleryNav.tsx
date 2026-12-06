@@ -313,7 +313,9 @@ export function GalleryNav({
                 <span className="gal-job__status">{JOB_STATUS_LABELS[job.status] ?? job.status}</span>
               </div>
               {job.status === "running" || job.status === "queued" ? (
-                <div className="gal-job__bar" aria-hidden="true" />
+                job.type === "dataset-tags" && job.progress.total ? (
+                  <progress aria-label="训练集打标进度" max={job.progress.total} value={job.progress.imported} />
+                ) : <div className="gal-job__bar" aria-hidden="true" />
               ) : null}
               <div className="gal-job__text">{jobProgressText(job)}</div>
               {job.progress?.currentPath && job.status === "running" ? (
@@ -323,7 +325,7 @@ export function GalleryNav({
               ) : null}
               {job.progress?.errors?.length ? (
                 <details className="gal-job__errors">
-                  <summary>{job.progress.errors.length} files failed</summary>
+                  <summary>{job.progress.errors.length} errors</summary>
                   <ul>
                     {job.progress.errors.slice(0, 20).map((error, index) => (
                       <li key={index}>{error}</li>
@@ -350,6 +352,10 @@ export function GalleryNav({
                     <IconClose size={12} /> Cancel
                   </button>
                 </div>
+              ) : job.type === "dataset-tags" && job.status === "failed" ? (
+                <button type="button" className="ui-btn--sm" onClick={() => onJobAction(job, "resume")}>
+                  <IconPlay size={12} /> 重试打标
+                </button>
               ) : null}
             </div>
           ))

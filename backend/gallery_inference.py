@@ -3,8 +3,7 @@
 Nothing is downloaded or uploaded. Importing this module never loads weights.
 The worker accepts local files only and returns every model score, unfiltered.
 WD preprocessing reference: https://huggingface.co/spaces/SmilingWolf/wd-tagger/blob/main/app.py
-Only the documented WD NHWC float32/BGR profile is supported; PixAI architecture
-and caption adapters must be supplied/validated before they can be enabled.
+WD uses the documented NHWC float32/BGR profile.
 """
 from __future__ import annotations
 
@@ -21,6 +20,7 @@ import sys
 _PATH_KEYS = ("wdModelPath", "wdTagsPath", "pixaiModelPath", "captionModelPath")
 _CONFIG_KEYS = _PATH_KEYS + ("wdModelId", "wdProfile", "wdModelSha256", "wdTagsSha256", "deviceId")
 _CATEGORIES = {0: "general", 1: "artist", 3: "copyright", 4: "character", 9: "rating"}
+PIXAI_MODEL_ID = "pixai-labs/pixai-tagger-v0.9"
 
 
 def _config(config):
@@ -93,9 +93,10 @@ def get_capabilities(config=None):
           "modelId": config.get("wdModelId", ""), "profile": config.get("wdProfile", ""),
           "blockers": blockers, "providers": providers, "fullProbabilities": True,
           "execution": "explicit-background-subprocess", "license": "Owner must obtain weights and accept any applicable license", "files": {key: files[key] for key in ("wdModelPath", "wdTagsPath")}}
-    pixai = {"implemented": False, "ready": False, "runtimeVerified": False,
+    pixai = {"implemented": True, "ready": False, "runtimeVerified": False,
+             "modelId": PIXAI_MODEL_ID, "execution": "character-dataset",
              "files": {"pixaiModelPath": files["pixaiModelPath"]},
-             "blockers": ["PixAI model architecture/preprocessing/label contract is unspecified; a path alone cannot enable inference", "Owner must supply licensed model files and validation fixtures"]}
+             "blockers": ["PixAI runs in the post-render dataset worker. Its GPU runtime and files are checked when that job starts."]}
     caption = {"implemented": False, "ready": False, "runtimeVerified": False,
                "files": {"captionModelPath": files["captionModelPath"]},
                "blockers": ["Local caption model and validated GPU adapter are not supplied", "Owner must supply licensed model files and caption validation fixtures"]}
@@ -122,17 +123,22 @@ def run_wd_onnx(image_path, config):
     Model/label digests are evidence of the actual local inputs, not proof of
     upstream identity unless the Owner supplies and verifies expected digests.
     """
+    return load_wd_onnx(config)(image_path)
+
+
+def load_wd_onnx(config):
     config = _config(config)
     capabilities = get_capabilities(config)
     adapter = capabilities["adapters"]["wd_onnx"]
     if not adapter["ready"]:
         raise RuntimeError("; ".join(adapter["blockers"]))
-    image_path = Path(image_path).expanduser()
-    if not image_path.is_absolute() or not image_path.is_file():
-        raise ValueError("image_path must be an existing absolute local image path")
     import numpy as np
     import onnxruntime as ort
-    from PIL import Image, ImageOps
+    from PIL import Image
+
+    # Load the CUDA/cuDNN DLLs from the isolated PyTorch CUDA 12 runtime on Windows.
+    if os.name == "nt" and _package_available("torch"):
+        import torch
 
     model_digest, tags_digest = _sha256(config["wdModelPath"]), _sha256(config["wdTagsPath"])
     for key, actual in (("wdModelSha256", model_digest), ("wdTagsSha256", tags_digest)):
@@ -149,7 +155,8 @@ def run_wd_onnx(image_path, config):
         if not row["name"] or int(row["category"]) not in _CATEGORIES:
             raise ValueError("WD labels contain an empty name or unsupported category")
     session_options = ort.SessionOptions()
-    session_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    # ORT assigns shape/constant nodes to CPU even in a CUDA session. Require the
+    # CUDA provider and disable run-time provider fallback for the whole model.
     session = ort.InferenceSession(config["wdModelPath"], sess_options=session_options,
                                    providers=[("CUDAExecutionProvider", {"device_id": config.get("deviceId", 0)})])
     session.disable_fallback()
@@ -162,26 +169,44 @@ def run_wd_onnx(image_path, config):
     if inputs[0].type != "tensor(float)" or len(shape) != 4 or shape[-1] != 3 or not isinstance(shape[1], int) or shape[1] != shape[2] or not 64 <= shape[1] <= 4096 or (isinstance(shape[0], int) and shape[0] != 1):
         raise ValueError("WD adapter requires NHWC float32 square RGB input, batch 1 or dynamic")
     size = shape[1]
-    with Image.open(image_path) as original:
+    schema = [(row["name"], _CATEGORIES[int(row["category"])]) for row in labels]
+
+    def predict(image_path):
+        rgb = open_rgb(image_path)
+        side = max(rgb.size)
+        square = Image.new("RGB", (side, side), "white")
+        square.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
+        square = square.resize((size, size), Image.Resampling.BICUBIC)
+        data = np.asarray(square, dtype=np.float32)[:, :, ::-1][None, ...].copy()
+        values = np.asarray(session.run([outputs[0].name], {inputs[0].name: data})[0])
+        if values.shape != (1, len(labels)):
+            raise ValueError(f"WD output {values.shape} does not match {len(labels)} label rows")
+        return {"modelId": config["wdModelId"], "adapter": "wd_onnx", "profile": "wd-v3", "provider": "CUDAExecutionProvider",
+                "runtimeVerified": True, "modelIdentityVerified": bool(config.get("wdModelSha256") and config.get("wdTagsSha256")),
+                "modelSha256": model_digest, "tagsSha256": tags_digest, "tags": scored_tags(schema, values[0])}
+
+    return predict
+
+
+def open_rgb(image_path):
+    from PIL import Image, ImageOps
+
+    path = Path(image_path).expanduser()
+    if not path.is_absolute() or not path.is_file():
+        raise ValueError("image_path must be an existing absolute local image path")
+    with Image.open(path) as original:
         rgba = ImageOps.exif_transpose(original).convert("RGBA")
-        rgb = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        rgb.alpha_composite(rgba)
-        rgb = rgb.convert("RGB")
-    side = max(rgb.size)
-    square = Image.new("RGB", (side, side), "white")
-    square.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
-    square = square.resize((size, size), Image.Resampling.BICUBIC)
-    data = np.asarray(square, dtype=np.float32)[:, :, ::-1][None, ...].copy()
-    values = np.asarray(session.run([outputs[0].name], {inputs[0].name: data})[0])
-    if values.shape != (1, len(labels)):
-        raise ValueError(f"Model output {values.shape} does not match {len(labels)} label rows")
-    scores = [float(value) for value in values[0]]
-    if any(not math.isfinite(score) or not 0 <= score <= 1 for score in scores):
-        raise ValueError("WD model output must contain probabilities between 0 and 1; logits are not silently transformed")
-    return {"modelId": config["wdModelId"], "adapter": "wd_onnx", "profile": "wd-v3", "provider": "CUDAExecutionProvider",
-            "runtimeVerified": True, "modelIdentityVerified": bool(config.get("wdModelSha256") and config.get("wdTagsSha256")),
-            "modelSha256": model_digest, "tagsSha256": tags_digest,
-            "tags": [{"name": row["name"], "category": _CATEGORIES[int(row["category"])], "probability": score} for row, score in zip(labels, scores)]}
+        background = Image.new("RGBA", rgba.size, "white")
+        background.alpha_composite(rgba)
+        return background.convert("RGB")
+
+
+def scored_tags(schema, values):
+    scores = [float(value) for value in values]
+    if len(scores) != len(schema) or any(not math.isfinite(score) or not 0 <= score <= 1 for score in scores):
+        raise ValueError("Model output must contain one probability between 0 and 1 for each label")
+    return [{"name": name, "category": category, "probability": score}
+            for (name, category), score in zip(schema, scores)]
 
 
 def start_wd_worker(image_path, config):

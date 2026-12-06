@@ -48,6 +48,7 @@ export function PathField({
       <span className="ui-field__label">{label}</span>
       <div className="ui-input-row">
         <input
+          aria-label={label}
           value={value}
           onChange={(event) => onChange(event.target.value)}
           placeholder={placeholder ?? (kind === "folder" ? "D:\\Folder" : "D:\\Folder\\file")}

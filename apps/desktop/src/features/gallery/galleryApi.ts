@@ -84,7 +84,7 @@ export type GalleryAssetSummary = Omit<
 };
 export type GalleryJob = {
   id: string;
-  type: "scan" | "wd" | "control";
+  type: "scan" | "wd" | "control" | "dataset-tags";
   rootIds: string[];
   status: "queued" | "running" | "paused" | "completed" | "cancelled" | "failed";
   processed: number;
@@ -337,6 +337,10 @@ export function galleryWorkflowUrl(id: string) {
 /** A ControlNet / IPAdapter / img2img input image found in this computer's ComfyUI input folder. */
 export function galleryReferenceUrl(id: string, node: string) {
   return `${backendBaseUrl()}/api/gallery${assetPath(id)}/reference/${encodeURIComponent(node)}`;
+}
+
+export function galleryRenderImageUrl(id: string, action: string, filename: string) {
+  return `${backendBaseUrl()}/api/gallery/character-renders/${encodeURIComponent(id)}/${encodeURIComponent(action)}/${encodeURIComponent(filename)}`;
 }
 
 /** Thin typed calls only. State, selection, polling, drafts and layout belong to the frontend. */
