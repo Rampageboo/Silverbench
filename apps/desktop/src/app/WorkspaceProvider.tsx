@@ -39,9 +39,11 @@ function applySessionTab(
 
 export function WorkspaceProvider({
   connected,
+  onStartupRestored,
   children
 }: {
   connected: boolean;
+  onStartupRestored?: () => void;
   children: React.ReactNode;
 }) {
   const { invalidateImagePoolCache, invalidateBoxLabelCache } = useWorkspaceCache();
@@ -184,6 +186,10 @@ export function WorkspaceProvider({
       cancelled = true;
     };
   }, [connected, openFolder, refreshRecent, showToast]);
+
+  useEffect(() => {
+    if (connected && initPhase === "ready") onStartupRestored?.();
+  }, [connected, initPhase, onStartupRestored]);
 
   useEffect(() => {
     if (!workspaceRoot || initPhase !== "ready" || ["home", "gallery", "lora", "lora-labels", "lora-train"].includes(activeTab)) return;

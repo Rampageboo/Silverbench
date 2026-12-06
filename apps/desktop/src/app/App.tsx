@@ -21,7 +21,8 @@ export function App() {
   const [startupStage, setStartupStage] = useState("Preparing the workspace…");
   const [startupDetail, setStartupDetail] = useState("Loading the interface");
   const [startupMode] = useState(readStartupOverlayMode);
-  const bootFinishedRef = useRef(false);
+  const [workspaceRestored, setWorkspaceRestored] = useState(false);
+  const [nativeTabReady, setNativeTabReady] = useState(false);
   const overlayPaintedRef = useRef(false);
   const [overlayPainted, setOverlayPainted] = useState(false);
   const startupActive = startupPhase !== "hidden";
@@ -35,19 +36,24 @@ export function App() {
     let cancelled = false;
     const poll = async () => {
       const status = await runtimeStatus();
-      if (!cancelled) setRuntime(status);
+      if (!cancelled) {
+        setRuntime(status);
+        timer = window.setTimeout(poll, 1000);
+      }
     };
+    let timer: number;
     void poll();
-    const timer = window.setInterval(() => void poll(), 1000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [connected]);
 
   const notifyNativeTabReady = useCallback(() => {
-    window.dispatchEvent(new CustomEvent("ywb-native-tab-ready"));
+    setNativeTabReady(true);
   }, []);
+
+  const notifyWorkspaceRestored = useCallback(() => setWorkspaceRestored(true), []);
 
   const handleOverlayPainted = useCallback(() => {
     if (overlayPaintedRef.current) return;
@@ -82,7 +88,7 @@ export function App() {
   }, [startupActive]);
 
   useEffect(() => {
-    if (!startupActive) return;
+    if (startupPhase !== "active") return;
     if (!connected && runtime?.packaged && runtime.phase === "failed") {
       setStartupStage("Runtime setup failed");
       setStartupDetail(runtime.detail?.error || runtime.error || "See the log for details");
@@ -106,41 +112,37 @@ export function App() {
     setStartupProgress((value) => Math.max(value, 28));
     setStartupStage("Restoring the workspace…");
     setStartupDetail("Backend connected, opening the last workspace");
-  }, [backendError, connected, startupActive, runtime]);
+  }, [backendError, connected, startupPhase, runtime]);
 
   useEffect(() => {
-    if (!startupActive) return;
+    if (startupPhase !== "active" || !connected || !workspaceRestored || !nativeTabReady) return;
+    setStartupProgress(100);
+    setStartupStage("Ready");
+    setStartupDetail("Tools loaded");
+    setStartupPhase("done");
+  }, [connected, nativeTabReady, startupPhase, workspaceRestored]);
 
-    function finishStartup(detail = "Tools loaded") {
-      if (bootFinishedRef.current) return;
-      bootFinishedRef.current = true;
-      setStartupProgress(100);
-      setStartupStage("Ready");
-      setStartupDetail(detail);
-      setStartupPhase("done");
-      window.setTimeout(() => setStartupPhase("hidden"), 280);
-    }
+  useEffect(() => {
+    if (startupPhase !== "done") return;
+    const timer = window.setTimeout(() => setStartupPhase("hidden"), 280);
+    return () => window.clearTimeout(timer);
+  }, [startupPhase]);
 
-    function onNativeTabReady() {
-      finishStartup("Tools loaded");
-    }
+  useEffect(() => {
+    if (startupPhase !== "active") return;
 
     // A first-run runtime install can take many minutes: keep waiting while it runs.
     let fallbackTimer = 0;
     const armFallback = () => {
       fallbackTimer = window.setTimeout(() => {
         if (runtimeBusyRef.current) armFallback();
-        else finishStartup("Loading timed out; workbench opened");
+        else setStartupPhase("hidden");
       }, 90000);
     };
     armFallback();
 
-    window.addEventListener("ywb-native-tab-ready", onNativeTabReady as EventListener);
-    return () => {
-      window.clearTimeout(fallbackTimer);
-      window.removeEventListener("ywb-native-tab-ready", onNativeTabReady as EventListener);
-    };
-  }, [startupActive]);
+    return () => window.clearTimeout(fallbackTimer);
+  }, [startupPhase]);
 
   return (
     <>
@@ -163,10 +165,10 @@ export function App() {
           <AppUpdateProvider>
             <ConfirmProvider>
               <WorkspaceCacheProvider>
-                <WorkspaceProvider connected={connected}>
+                <WorkspaceProvider connected={connected} onStartupRestored={notifyWorkspaceRestored}>
                   <WorkbenchBody
                     onNativeTabReady={notifyNativeTabReady}
-                    backendConnected={connected || startupActive}
+                    backendConnected={connected}
                   />
                 </WorkspaceProvider>
               </WorkspaceCacheProvider>
