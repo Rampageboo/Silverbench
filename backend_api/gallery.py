@@ -24,6 +24,15 @@ def get_library() -> GalleryLibrary:
         return _library
 
 
+def has_active_jobs() -> bool:
+    # A close check should not create a library or start its worker.
+    from backend.gallery_character_render import has_active_render
+    if has_active_render():
+        return True
+    with _guard:
+        return _library is not None and _library.has_active_jobs()
+
+
 def close_library() -> None:
     """API lifespan shutdown hook; subsequent startup can create a fresh singleton."""
     global _library
@@ -66,6 +75,8 @@ def _rules(library: GalleryLibrary) -> dict:
 
 def _with_prompts(library: GalleryLibrary, asset: dict, options: dict | None = None) -> dict:
     from backend.gallery_prompts import assemble_prompts
+    if (options or {}).get("mode") == "train":
+        asset = library.training_record(asset, root_id=options.get("rootId"))
     return {**asset, "prompts": assemble_prompts(asset, options=options, rules=_rules(library))}
 
 
@@ -196,6 +207,34 @@ def start_character_dataset(payload: dict = Body(...)) -> dict:
     return _call(start, get_library(), payload)
 
 
+@router.post("/lora-workspace/open")
+def open_lora_workspace(payload: dict = Body(...)) -> dict:
+    from backend.gallery_lora_workspace import inspect_workspace
+
+    return _call(inspect_workspace, payload.get("folder"))
+
+
+@router.post("/lora-workspace/save")
+def save_lora_workspace(payload: dict = Body(...)) -> dict:
+    from backend.gallery_lora_workspace import save_workspace
+
+    return _call(save_workspace, payload.get("folder"), payload.get("revision"), payload.get("changes"))
+
+
+@router.post("/lora-workspace/use")
+def use_lora_workspace(payload: dict = Body(...)) -> dict:
+    from backend.gallery_lora_workspace import use_workspace
+
+    return _call(use_workspace, get_library(), payload.get("folder"))
+
+
+@router.post("/lora-workspace/prepare-training")
+def prepare_lora_workspace_training(payload: dict = Body(...)) -> dict:
+    from backend.gallery_lora_workspace import prepare_training
+
+    return _call(prepare_training, payload.get("folder"), payload.get("format"))
+
+
 @router.post("/character-datasets/archive")
 def character_dataset_archive(payload: dict = Body(...)) -> dict:
     from backend.gallery_dataset_archive import start
@@ -221,10 +260,34 @@ def scan(payload: dict = Body(default={})) -> dict:
 @router.get("/assets")
 def assets(q: str = "", rootId: str | None = None, collection: str | None = None,
            minRating: int = Query(default=0, ge=0, le=5), hasMetadata: bool | None = None, needsReverse: bool = False,
-           offset: int = Query(default=0, ge=0), limit: int = Query(default=60, ge=1, le=200)) -> dict:
+           review: str | None = None, offset: int = Query(default=0, ge=0), limit: int = Query(default=60, ge=1, le=200)) -> dict:
     return _call(get_library().list_assets, q=q, root_id=rootId, collection=collection,
                  min_rating=minRating, has_metadata=hasMetadata, needs_reverse=needsReverse,
-                 offset=offset, limit=limit)
+                 review=review, offset=offset, limit=limit)
+
+
+@router.get("/lora-review/revision")
+def lora_review_revision() -> dict:
+    return {"revision": _call(get_library().lora_review_revision)}
+
+
+@router.post("/assets/{asset_id}/lora-review/evidence")
+def lora_review_evidence(asset_id: str, payload: dict = Body(default={})) -> dict:
+    from backend.gallery_lora_review import review_snapshot
+
+    return _call(review_snapshot, get_library(), asset_id, payload)
+
+
+@router.post("/assets/{asset_id}/lora-review/flag")
+def lora_review_flag(asset_id: str, payload: dict = Body(...)) -> dict:
+    return {"flags": _call(get_library().update_lora_review_flag, asset_id, payload.get("kind"),
+                           payload.get("reason"), payload.get("source", "desktop"))}
+
+
+@router.post("/assets/{asset_id}/lora-review/resolve")
+def resolve_lora_review_flag(asset_id: str, payload: dict = Body(...)) -> dict:
+    return {"flags": _call(get_library().resolve_lora_review_flag, asset_id,
+                           payload.get("kind"), payload.get("updatedAt"))}
 
 
 @router.get("/assets/{asset_id}")
@@ -335,6 +398,8 @@ def summary(payload: dict = Body(...)) -> dict:
     if not isinstance(options, dict):
         raise HTTPException(400, "Summary options must be an object.")
     records = _call(library.selected, payload.get("ids", []))
+    if options.get("mode") == "train":
+        records = [library.training_record(record, root_id=options.get("rootId")) for record in records]
     return _call(summarize_records, records, options=options, rules=_call(_rules, library))
 
 
@@ -345,4 +410,15 @@ def process(payload: dict = Body(...)) -> dict:
 
 @router.post("/export")
 def export(payload: dict = Body(...)) -> dict:
+    if payload.get("workspaceFolder"):
+        from backend.gallery_lora_workspace import export_workspace
+
+        return _call(export_workspace, get_library(), payload)
     return _call(get_library().export, payload)
+
+
+@router.post("/training-preflight")
+def training_preflight(payload: dict = Body(...)) -> dict:
+    from backend.gallery_training_preflight import preflight
+
+    return _call(preflight, get_library(), payload)

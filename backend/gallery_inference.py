@@ -17,13 +17,12 @@ from pathlib import Path
 import subprocess
 import sys
 
-_PATH_KEYS = ("wdModelPath", "wdTagsPath", "pixaiModelPath", "pixaiV10Directory", "captionModelPath")
+_PATH_KEYS = ("wdModelPath", "wdTagsPath", "pixaiV10Directory", "captionModelPath")
 _CONFIG_KEYS = _PATH_KEYS + ("wdModelId", "wdProfile", "wdModelSha256", "wdTagsSha256", "deviceId", "pixaiVersion")
 _CATEGORIES = {0: "general", 1: "artist", 3: "copyright", 4: "character", 9: "rating"}
-PIXAI_MODEL_ID = "pixai-labs/pixai-tagger-v0.9"
+RETIRED_PIXAI_MODEL_ID = "pixai-labs/pixai-tagger-v0.9"
 PIXAI_V10_MODEL_ID = "pixai-labs/pixai-tagger-v1.0"
 PIXAI_DEFAULT_VERSION = "v1.0"
-PIXAI_ADAPTERS = {"v0.9": ("pixai_v09", PIXAI_MODEL_ID), "v1.0": ("pixai_v10", PIXAI_V10_MODEL_ID)}
 PIXAI_V10_THRESHOLDS = {"general": .17, "character": .27, "style": .15, "copyright": .24, "meta": .17, "rating": .41}
 WD_MODEL_ID = "SmilingWolf/wd-eva02-large-tagger-v3"
 RATING_NAMES = {"rating:g": "general", "rating:s": "sensitive", "rating:q": "questionable", "rating:e": "explicit"}
@@ -43,8 +42,8 @@ def _config(config):
             raise ValueError(f"{key} must be a string")
         elif key.endswith("Sha256") and value and (len(value) != 64 or any(c not in "0123456789abcdefABCDEF" for c in value)):
             raise ValueError(f"{key} must be a SHA256 hexadecimal digest")
-    if result.get("pixaiVersion", PIXAI_DEFAULT_VERSION) not in PIXAI_ADAPTERS:
-        raise ValueError("pixaiVersion must be v0.9 or v1.0")
+    if result.get("pixaiVersion", PIXAI_DEFAULT_VERSION) != PIXAI_DEFAULT_VERSION:
+        raise ValueError("Only PixAI v1.0 is supported.")
     return result
 
 
@@ -106,7 +105,7 @@ def get_capabilities(config=None, *, include_dataset=True):
         from backend.gallery_dataset_tagging import dataset_capabilities
 
         dataset = dataset_capabilities(config)
-        dataset["pixai"] = dataset["pixai_v09"]  # Compatibility for callers of the former single-version capability.
+        dataset["pixai"] = dataset["pixai_v10"]  # Compatibility for callers of the former single-version capability.
     caption = {"implemented": False, "ready": False, "runtimeVerified": False,
                "files": {"captionModelPath": files["captionModelPath"]},
                "blockers": ["Local caption model and validated GPU adapter are not supplied", "Owner must supply licensed model files and caption validation fixtures"]}

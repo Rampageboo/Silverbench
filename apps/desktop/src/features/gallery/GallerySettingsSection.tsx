@@ -23,9 +23,7 @@ type Fields = {
   wdModelId: string;
   deviceId: string;
   wdProfileV3: boolean;
-  pixaiModelPath: string;
   pixaiV10Directory: string;
-  pixaiVersion: NonNullable<GallerySettings["pixaiVersion"]>;
   modelThresholds: TaggerThresholds;
   lowLoadTagging: boolean;
   taggingBatchSize: string;
@@ -47,9 +45,7 @@ function fieldsFrom(settings: GallerySettings): Fields {
     wdModelId: settings.wdModelId ?? "",
     deviceId: settings.deviceId === undefined ? "" : String(settings.deviceId),
     wdProfileV3: settings.wdProfile === "wd-v3",
-    pixaiModelPath: settings.pixaiModelPath ?? "",
     pixaiV10Directory: settings.pixaiV10Directory ?? "",
-    pixaiVersion: settings.pixaiVersion ?? "v1.0",
     modelThresholds: settings.modelThresholds ?? {},
     lowLoadTagging: settings.taggingLowLoad?.enabled ?? false,
     taggingBatchSize: String(settings.taggingLowLoad?.batchSize ?? 8),
@@ -110,7 +106,6 @@ const PIXAI_V10_DEFAULTS = {
 };
 const THRESHOLD_MODELS = [
   { id: "pixai-labs/pixai-tagger-v1.0", label: "PixAI v1.0", categories: Object.keys(PIXAI_V10_DEFAULTS) },
-  { id: "pixai-labs/pixai-tagger-v0.9", label: "PixAI v0.9", categories: ["general", "character"] },
   {
     id: "SmilingWolf/wd-eva02-large-tagger-v3",
     label: "WD EVA02-Large v3",
@@ -278,9 +273,7 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
       assign("wdModelPath", fields.wdModelPath);
       assign("wdTagsPath", fields.wdTagsPath);
       assign("wdModelId", fields.wdModelId);
-      assign("pixaiModelPath", fields.pixaiModelPath);
       assign("pixaiV10Directory", fields.pixaiV10Directory);
-      next.pixaiVersion = fields.pixaiVersion;
       next.pixaiUniqueGeneral = fields.pixaiUniqueGeneral;
       next.trainingRating = fields.trainingRating;
       next.modelThresholds = fields.modelThresholds;
@@ -351,16 +344,6 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
         <>
           {page === "models" ? (
             <>
-              <label className="ui-field">
-                <span className="ui-field__label">PixAI version for tagging and captions</span>
-                <select
-                  value={fields.pixaiVersion}
-                  onChange={(event) => set({ pixaiVersion: event.target.value === "v0.9" ? "v0.9" : "v1.0" })}
-                >
-                  <option value="v1.0">PixAI v1.0</option>
-                  <option value="v0.9">PixAI v0.9</option>
-                </select>
-              </label>
               <section className="settings-group">
                 <div className="settings-group__head">
                   <h4>WD Tagger</h4>
@@ -405,12 +388,6 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
                   <h4>PixAI</h4>
                 </div>
                 <div className="gset-fields">
-                  <PathField
-                    label="PixAI v0.9 weights"
-                    kind="file"
-                    value={fields.pixaiModelPath}
-                    onChange={(value) => set({ pixaiModelPath: value })}
-                  />
                   <PathField
                     label="PixAI v1.0 model folder"
                     value={fields.pixaiV10Directory}

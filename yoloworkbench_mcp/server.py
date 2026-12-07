@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -11,7 +12,7 @@ from .gallery import GalleryTools
 
 
 SERVER_INSTRUCTIONS = (
-    "Silverbench: a local workbench for YOLO datasets and an image gallery. "
+    "RampageWorkbench: a local workbench for YOLO datasets and an image gallery. "
     "The app must be running. Workspaces are folders the user opened in the app (or configured roots).\n"
     "Labeling: call list_classes, then list_images (e.g. filter='unlabeled'), view_image to look at a picture "
     "(existing boxes are drawn as '#index classId:name'), then set_boxes / set_class. Boxes are normalized 0..1: "
@@ -247,6 +248,83 @@ def create_server(bridge: YoloWorkBenchBridge | None = None) -> FastMCP:
     ) -> dict[str, Any]:
         """Write a caption and/or tags (plus optional notes, 0-5 rating, collection) for a gallery image."""
         return gallery.describe(asset_id, caption, tags, tags_mode, notes, rating, collection)
+
+    @server.tool(annotations=_read_only("List LoRA review images"))
+    def lora_review_list(
+        root_id: str | None = None, query: str = "",
+        review: Literal["flagged", "fix-tags", "rerender"] | None = None,
+        offset: int = 0, limit: int = 30,
+    ) -> dict[str, Any]:
+        """Find LoRA images or marked shots by dataset root, filename and review type. Without a root ID, return available roots too."""
+        return gallery.lora_review_list(root_id, query, review, offset, limit)
+
+    @server.tool(annotations=_read_only("Inspect LoRA evidence"), structured_output=False)
+    def lora_review_view(
+        asset_id: str, root_id: str | None = None, score_query: str = "",
+        max_edge: int = 1280, options: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        """View the shot, original render caption, bounded WD/PixAI scores, both training captions and review flags.
+        Use score_query to look up a particular tag. Pass export options to reproduce the UI's caption choices."""
+        jpeg, evidence = gallery.lora_review_view(asset_id, root_id, score_query, max_edge, options)
+        return [Image(data=jpeg, format="jpeg"), evidence]
+
+    @server.tool(annotations=_stateful("Flag a LoRA image for review", idempotent=True))
+    def lora_review_mark(asset_id: str, kind: Literal["fix-tags", "rerender"], reason: str) -> dict[str, Any]:
+        """Create a review flag visible in the LoRA Tags page. This leaves captions, source images and render jobs untouched."""
+        return gallery.lora_review_mark(asset_id, kind, reason)
+
+    def workspace_folder(value: str) -> str:
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("Pass the absolute NAS workspace directory.")
+        resolved = path.resolve()
+        try:
+            return str(tools.paths.require(resolved, label="LoRA workspace", kind="directory"))
+        except PermissionError:
+            settings = tools.backend.get_json("/api/gallery/settings")
+            if any(Path(root).resolve() == resolved for root in settings.get("loraWorkspaces", [])):
+                return str(resolved)
+            raise PermissionError("Select the LoRA workspace in Silverbench before using it from MCP.") from None
+
+    @server.tool(annotations=_stateful("Open or edit a LoRA workspace", idempotent=True))
+    def lora_workspace(
+        folder: str, revision: str | None = None, changes: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read a registered NAS workspace, or update its version, paths, triggers and machine profile using its revision."""
+        folder = workspace_folder(folder)
+        if changes is not None:
+            return tools.backend.post_json("/api/gallery/lora-workspace/save", {"folder": folder, "revision": revision, "changes": changes})
+        return tools.backend.post_json("/api/gallery/lora-workspace/open", {"folder": folder})
+
+    @server.tool(annotations=_stateful("Inspect or render the workspace pilot"))
+    def lora_workspace_render(folder: str, setup: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Inspect the selected character, or start a pilot with the inspected rig setup on the assigned preparation GPU."""
+        folder = workspace_folder(folder)
+        info = tools.backend.post_json("/api/gallery/lora-workspace/open", {"folder": folder})
+        request = {key: info["resolved"][key] for key in ("roleFolder", "model")}
+        if setup is None:
+            return tools.backend.post_json("/api/gallery/character-datasets/inspect", request)
+        return tools.backend.post_json("/api/gallery/character-datasets/start", {
+            **request, "workspaceFolder": folder, "setup": setup,
+        })
+
+    @server.tool(annotations=_stateful("Export the workspace training version"))
+    def lora_workspace_export(
+        folder: str, ids: list[str], format: Literal["noobai", "anima"] = "noobai",
+        validation_fraction: float = 0, split_seed: str = "silverbench",
+    ) -> dict[str, Any]:
+        """Export reviewed images from the registered workspace version and write the portable training handoff."""
+        return tools.backend.post_json("/api/gallery/export", {
+            "workspaceFolder": workspace_folder(folder), "ids": ids, "format": format,
+            "validationFraction": validation_fraction, "splitSeed": split_seed,
+        })
+
+    @server.tool(annotations=_stateful("Verify and receive a LoRA training handoff", idempotent=True))
+    def lora_workspace_prepare_training(folder: str, format: Literal["noobai", "anima"] = "noobai") -> dict[str, Any]:
+        """On the assigned training GPU, verify the exported files and write the local trainer dataset paths."""
+        return tools.backend.post_json("/api/gallery/lora-workspace/prepare-training", {
+            "folder": workspace_folder(folder), "format": format,
+        })
 
     # -- Opt-in model API review -------------------------------------------------
 

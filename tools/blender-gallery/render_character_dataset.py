@@ -93,7 +93,7 @@ def detail_rule(renderer, setup, scale, index, name):
                   scale, [-40, -17] if index % 2 else [15, 39], [2, 15], .43)
 
 
-def appropriate_face(session, setup, frame, scale, seed):
+def appropriate_face(session, setup, frame, scale, seed, distinct=None):
     r, mask = session.renderer, session.mask
     if mask is None or not setup["eyes"] or not setup["landmarks"]:
         return None
@@ -117,7 +117,8 @@ def appropriate_face(session, setup, frame, scale, seed):
             r.prepare_shot(candidate, rule, seed)
             if eye_hits(r, tip, {mask.name}) >= 2:
                 session.show_mask(False)
-                return candidate, rule
+                if distinct is None or distinct(candidate, rule):
+                    return candidate, rule
     session.show_mask(False)
     return None
 
@@ -148,8 +149,11 @@ def run_shot(session, output, scratch, entry, setup, common, frame, stem, rule, 
     candidates = (review / name,) if entry["overlay"] else (output / name, review / name)
     for png in candidates:
         meta = png.with_suffix(".json")
-        if read_completed(meta, png, recipe) and (entry["overlay"] or png.with_suffix(".txt").is_file()):
-            return png, json.loads(meta.read_text(encoding="utf-8")), True
+        if read_completed(meta, png, recipe):
+            prior = json.loads(meta.read_text(encoding="utf-8"))
+            accepted = prior["shot"]["qa"]["accepted"] and not entry["overlay"]
+            if prior["file"] == name and accepted == (png.parent == output):
+                return png, prior, True
     session.show_mask(show)
     with TemporaryDirectory(prefix="frame-", dir=scratch) as temp:
         folder = Path(temp)
@@ -188,14 +192,22 @@ def keep_mask_pair(frames, output):
     return result
 
 
-def good_receipt(receipt, output):
+def good_receipt(receipt, output, signature, entry):
     for item in receipt["files"]:
         png = output / item["path"]
-        if not png.is_file() or not png.with_suffix(".json").is_file() or digest(png) != item["sha256"]:
+        if png.parent not in (output, output / "review") or not png.with_suffix(".json").is_file():
             return False
-        if item["caption"] and not png.with_suffix(".txt").is_file():
+        meta = png.with_suffix(".json")
+        row = json.loads(meta.read_text(encoding="utf-8"))
+        recipe = row["recipe"]
+        if (row["file"] != png.name or row["sha256"] != item["sha256"]
+                or recipe["signature"] != signature or recipe["blender_action"] != entry["name"]
+                or recipe["overlay"] != entry["overlay"] or item["caption"] != bool(row["caption"])
+                or (png.parent == output) != (row["shot"]["qa"]["accepted"] and not entry["overlay"])
+                or not read_completed(meta, png, recipe)):
             return False
-    return True
+    return bool(receipt["files"] or (receipt.get("planning") and all(
+        plan.get("skipped") for plan in receipt["planning"].values())))
 
 
 def render_dataset(request):
@@ -207,6 +219,11 @@ def render_dataset(request):
     if root_rig is None or root_rig.type != "ARMATURE":
         raise ValueError("The character rig is missing")
     entries = list(catalogue(root_rig))
+    sample = request.get("sampleActions")
+    if sample is not None:
+        if type(sample) is not int or not 1 <= sample <= 30:
+            raise ValueError("A workspace pilot must use 1–30 body actions.")
+        entries = [entry for entry in entries if not entry["overlay"]][:sample]
     first = next((entry for entry in entries if not entry["overlay"]), None)
     if first is None:
         raise ValueError("No body Actions are available on this rig")
@@ -215,6 +232,8 @@ def render_dataset(request):
         "contract": CONTRACT, "model": str(model), "source": stamp(model), "setup": settings,
         "toon": stamp(Path(request["toonModule"])) if settings["toon"] else None,
     }
+    if sample is not None:
+        signature["sampleActions"] = sample
     marker = output / MARKER
     if marker.exists():
         manifest = json.loads(marker.read_text(encoding="utf-8"))
@@ -223,10 +242,17 @@ def render_dataset(request):
     else:
         if any(output.iterdir()):
             raise ValueError("The output directory must be empty for a new dataset.")
-        manifest = {"signature": signature, "complete": False, "actions": {}}
+        manifest = {"signature": signature, "complete": False, "actions": {}, "planningVersion": 1}
         atomic_json(marker, manifest)
 
+    # Withdraw the completion marker before checking or replacing any cached files.
+    manifest["complete"] = False
+    atomic_json(marker, manifest)
     state = manifest["actions"]
+    planning_enabled = manifest.get("planningVersion") == 1
+    if planning_enabled:
+        from shot_planner import plan_shot
+    accepted_plans = []
     scratch = output / ".silverbench-work"
     scratch.mkdir(exist_ok=True)
     counts, errors = Counter(), []
@@ -236,7 +262,9 @@ def render_dataset(request):
         slug = re.sub(r"[\W_]+", "-", entry["label"], flags=re.UNICODE).strip("-")[:62] or "action"
         key = f"{index:03d}-{slug}"
         previous = state.get(entry["name"])
-        if previous and good_receipt(previous, output):
+        if previous and good_receipt(previous, output, signature, entry):
+            accepted_plans.extend((plan["stem"], plan["fingerprint"])
+                                  for plan in previous.get("planning", {}).values() if plan.get("accepted"))
             counts.update(previous["counts"])
             counts["reusedActions"] += 1
             counts["reusedFrames"] += len(previous["files"])
@@ -263,38 +291,79 @@ def render_dataset(request):
             clip.show_mask(False)
             frame = representative_frame(r, scene.objects.get(settings["eyes"]))
             r.scene.frame_set(frame)
-            prefix = f"{key}_{frame:04d}"
             common = {"signature": signature, "overlay": entry["overlay"]}
             specs = [("front", full([-24, -12])),
                      ("detail", detail_rule(r, settings, scale, index, entry["label"]))]
             if not entry["overlay"]:
                 specs[1:1] = [("side", full([83, 94] if index % 2 else [-94, -83])),
                               ("rear", full([137, 159] if index % 2 else [-159, -137]))]
-            saved = [run_shot(clip, output, scratch, entry, settings, common, frame, f"{prefix}_{view}", rule)
-                     for view, rule in specs]
-            if not entry["overlay"] and saved[-1][0].parent != output and settings.get("fallbackDetail"):
+            plans = {}
+            current_plans = []
+
+            def render_view(view, rule, selected_frame, *, show=False, caption=None, seed=None, plan=None):
+                if planning_enabled and not entry["overlay"]:
+                    plan = plan or plan_shot(clip, selected_frame, rule, key, view, accepted_plans + current_plans,
+                                             show=show, seed=seed)
+                    plans[view] = plan
+                    if plan.get("skipped"):
+                        return None
+                    selected_frame, rule, stem, seed = (plan[field] for field in ("frame", "rule", "stem", "seed"))
+                else:
+                    stem = f"{key}_{selected_frame:04d}_{view}"
+                result = run_shot(clip, output, scratch, entry, settings, common, selected_frame, stem, rule, show, caption, seed)
+                if plan is not None and result[0].parent == output:
+                    plan["accepted"] = True
+                    current_plans.append((stem, plan["fingerprint"]))
+                return result
+
+            saved = [item for view, rule in specs if (item := render_view(view, rule, frame)) is not None]
+            detail_passed = any(path.parent == output and "_detail" in path.stem for path, _, _ in saved)
+            if not entry["overlay"] and not detail_passed and settings.get("fallbackDetail"):
                 torso = detail("upper body costume", [settings["detail"], settings["detail"]],
                                scale, [-19, 19], [3, 14], .52)
-                saved.append(run_shot(clip, output, scratch, entry, settings, common,
-                                      frame, f"{prefix}_detail-torso", torso))
+                if item := render_view("detail-torso", torso, frame):
+                    saved.append(item)
             face_frame = None
             if not entry["overlay"]:
                 face_seed = key + "_face"
-                if match := appropriate_face(clip, settings, frame, scale, face_seed):
+                variants = (("eyes-visible", False, "eyes fully visible"), ("mask-on", True, settings["maskCaption"]))
+                face_plans, duplicate_faces = {}, []
+
+                def distinct(candidate, rule):
+                    for label, show, _ in variants:
+                        plan = plan_shot(clip, candidate, rule, key, f"face-{label}", accepted_plans + current_plans,
+                                         show=show, seed=face_seed, fixed_frame=True)
+                        if plan.get("skipped"):
+                            duplicate_faces.extend(plan["alternatives"])
+                            return False
+                        face_plans[label] = plan
+                    return True
+
+                if match := appropriate_face(clip, settings, frame, scale, face_seed, distinct if planning_enabled else None):
                     face_frame, rule = match
                     pairs = [
-                        run_shot(clip, output, scratch, entry, settings, common, face_frame,
-                                 f"{key}_{face_frame:04d}_face-{label}", rule, show, text, seed=face_seed)
-                        for label, show, text in (("eyes-visible", False, "eyes fully visible"),
-                                                 ("mask-on", True, settings["maskCaption"]))
+                        render_view(f"face-{label}", rule, face_frame, show=show, caption=text,
+                                    seed=face_seed, plan=face_plans.get(label))
+                        for label, show, text in variants
                     ]
-                    saved.extend(keep_mask_pair(pairs, output))
+                    paired = keep_mask_pair(pairs, output)
+                    if planning_enabled and not all(path.parent == output for path, _, _ in paired):
+                        stems = {path.stem for path, _, _ in paired}
+                        current_plans = [item for item in current_plans if item[0] not in stems]
+                        for label, _, _ in variants:
+                            plans[f"face-{label}"].pop("accepted", None)
+                    saved.extend(paired)
+                elif duplicate_faces:
+                    plans["face-pair"] = {"skipped": "no distinct frame for both eye-mask states", "alternatives": duplicate_faces}
             totals = Counter("overlays" if entry["overlay"] else "accepted" if path.parent == output else "review"
                              for path, _, _ in saved)
             totals["repaired"] = sum(row["shot"]["qa"]["adjusted"] for _, row, _ in saved)
+            totals["duplicatesSkipped"] = sum(bool(plan.get("skipped")) for plan in plans.values())
             state[entry["name"]] = {"name": entry["label"], "frame": frame, "faceFrame": face_frame, "counts": dict(totals),
+                                   "planning": plans,
                                    "files": [{"path": str(path.relative_to(output)), "sha256": row["sha256"],
                                               "caption": bool(row["caption"])} for path, row, _ in saved]}
+            accepted_plans.extend(current_plans)
             counts.update(totals)
             counts["reusedFrames"] += sum(reused for _, _, reused in saved)
         except Exception as error:
@@ -304,6 +373,14 @@ def render_dataset(request):
         manifest.update(complete=False, errors=errors)
         atomic_json(marker, manifest)
         progress(len(entries), index, counts, entry["label"])
+    expected = {item["path"] for group in state.values() for item in group["files"]
+                if Path(item["path"]).name == item["path"] and item["caption"]}
+    actual = {p.name for p in output.iterdir() if p.suffix.lower() in
+              (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".txt", ".atxt")}
+    expected.update(Path(name).with_suffix(".txt").name for name in list(expected))
+    if actual != expected or set(state) != {entry["name"] for entry in entries}:
+        errors.append({"error": "Unexpected or missing dataset files or actions. Reconcile the output or choose a new folder."})
+        counts["failedActions"] += 1
     manifest.update(complete=not errors, errors=errors, totals=dict(counts))
     atomic_json(marker, manifest)
     progress(len(entries), len(entries), counts, result=True)

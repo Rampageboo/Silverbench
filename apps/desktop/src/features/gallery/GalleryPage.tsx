@@ -19,7 +19,9 @@ import {
   galleryApi,
   type AssetQuery,
   type GalleryJob,
-  type PromptOptions
+  type PromptOptions,
+  type TrainingSplitOptions,
+  type LoraWorkspace
 } from "./galleryApi";
 import {
   AddRootDialog,
@@ -34,6 +36,9 @@ import { CharacterRenderDialog } from "./CharacterRenderDialog";
 import { CharacterDatasetDialog } from "./CharacterDatasetDialog";
 import { DatasetArchiveDialog, type ArchiveOperation } from "./DatasetArchiveDialog";
 import { GalleryDetail } from "./GalleryDetail";
+import { LoraReviewPanel, REVIEW_LABELS } from "./LoraReviewPanel";
+import { TrainingPreflightDialog } from "./TrainingPreflightDialog";
+import { LoraWorkspaceDialog } from "./LoraWorkspaceDialog";
 import { GRID_GAP, GRID_PADDING, GalleryGrid } from "./GalleryGrid";
 import { GalleryNav, type GalleryFilters } from "./GalleryNav";
 import {
@@ -82,6 +87,8 @@ type DialogState =
   | { kind: "character-render" }
   | { kind: "character-dataset" }
   | { kind: "archive"; operation: ArchiveOperation }
+  | { kind: "training-preflight" }
+  | { kind: "lora-workspace" }
   | { kind: "batch" }
   | { kind: "summary"; ids: string[]; options: PromptOptions }
   | { kind: "export"; ids: string[]; options: PromptOptions }
@@ -97,9 +104,24 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   const { showToast } = useToast();
   const [prefs, setPrefs] = useState<Prefs>(readPrefs);
   const mode = moduleMode ?? prefs.mode;
+  const reviewDesk = loraStage === "lora-labels";
+  const [reviewFilter, setReviewFilter] = useState<NonNullable<AssetQuery["review"]> | "">("");
+  const [editingReviewCaption, setEditingReviewCaption] = useState(false);
+  const [trainingSplit, setTrainingSplit] = useState<TrainingSplitOptions>({ validationFraction: 0, splitSeed: "silverbench" });
+  const [loraWorkspace, setLoraWorkspace] = useState<LoraWorkspace>();
+  const showReviewEvidence = reviewDesk && !editingReviewCaption;
   const initialTrainingRoot = useRef(false);
   const statusState = useGalleryStatus(active);
   const { status } = statusState;
+
+  useEffect(() => {
+    if (!active || !loraStage || loraWorkspace) return;
+    const folder = window.localStorage.getItem("silverbench.loraWorkspace");
+    if (!folder) return;
+    const controller = new AbortController();
+    galleryApi.openLoraWorkspace(folder, controller.signal).then(setLoraWorkspace).catch(() => {});
+    return () => controller.abort();
+  }, [active, loraStage, loraWorkspace]);
 
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebouncedValue(search.trim(), 300);
@@ -169,6 +191,34 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     setDetailToken((value) => value + 1);
   }, [statusState.changeToken]);
 
+  const refreshReview = useCallback(() => {
+    setListToken((value) => value + 1);
+    setDetailToken((value) => value + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!active || !reviewDesk) return;
+    const controller = new AbortController();
+    let previous: string | undefined;
+    const check = async () => {
+      try {
+        const { revision } = await galleryApi.loraReviewRevision(controller.signal);
+        if (controller.signal.aborted) return;
+        if (previous !== undefined && revision !== previous) refreshReview();
+        previous = revision;
+      } catch {
+        // Transient polling failures leave the current review visible.
+      }
+    };
+    void check();
+    const timer = window.setInterval(() => void check(), 3500);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [active, reviewDesk, refreshReview]);
+
+  useEffect(() => {
+    if (!reviewDesk) setEditingReviewCaption(false);
+  }, [reviewDesk]);
+
   const query = useMemo<AssetQuery>(() => {
     const value: AssetQuery = {};
     if (debouncedSearch) value.q = debouncedSearch;
@@ -177,8 +227,9 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     if (filters.minRating) value.minRating = filters.minRating;
     if (filters.hasMetadata !== undefined) value.hasMetadata = filters.hasMetadata;
     if (filters.needsReverse) value.needsReverse = true;
+    if (reviewDesk && reviewFilter) value.review = reviewFilter;
     return value;
-  }, [debouncedSearch, filters]);
+  }, [debouncedSearch, filters, reviewDesk, reviewFilter]);
 
   const backendReady = Boolean(status);
   const [knownTotal, setKnownTotal] = useState(0);
@@ -237,8 +288,12 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     if (index >= 0 && index !== focus.index) setFocus({ id: focus.id, index });
   }, [data, focus, pendingFocusIndex]);
 
-  const { asset, setAsset, error: detailError } = useAssetDetail(focusedId, detailToken);
-  const promptOptions = useMemo(() => buildPromptOptions(mode, prefs.rules), [mode, prefs.rules]);
+  const { asset, setAsset, error: detailError } = useAssetDetail(showReviewEvidence ? null : focusedId, detailToken);
+  const promptOptions = useMemo(() => {
+    const options = buildPromptOptions(mode, prefs.rules);
+    if (mode === "train" && filters.rootId) options.rootId = filters.rootId;
+    return options;
+  }, [mode, prefs.rules, filters.rootId]);
   const { prompts, error: previewError } = usePromptPreview(asset, promptOptions);
 
   const draft = asset ? (drafts[asset.id] ?? draftFromAsset(asset)) : null;
@@ -454,11 +509,10 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   const capabilities = status?.capabilities;
   const wd = capabilities?.adapters?.wd_onnx ?? capabilities?.adapters?.wd;
   const wdReady = Boolean(wd?.ready);
-  const selectedPixai = capabilities?.pixaiVersion === "v0.9" ? "pixai_v09" : "pixai_v10";
-  const pixaiReady = Boolean(capabilities?.adapters?.[selectedPixai]?.ready);
+  const pixaiReady = Boolean(capabilities?.adapters?.pixai_v10?.ready);
   const datasetReady = Boolean(capabilities?.adapters?.dataset_wd?.ready && pixaiReady);
-  const manualModel = datasetReady ? "dataset" : pixaiReady ? selectedPixai : "wd";
-  const manualTaggers = datasetReady ? "WD + PixAI" : pixaiReady ? "PixAI" : "WD";
+  const manualModel = datasetReady ? "dataset" : pixaiReady ? "pixai_v10" : "wd";
+  const manualTaggers = datasetReady ? "WD + PixAI v1.0" : pixaiReady ? "PixAI v1.0" : "WD";
   const wdBlockers = wd?.blockers?.length
     ? wd.blockers.join("; ")
     : "WD tagger not ready (model path, onnxruntime-gpu or CUDA not set up)";
@@ -561,7 +615,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     filters.collection !== undefined ||
     filters.minRating ||
     filters.hasMetadata !== undefined ||
-    filters.needsReverse
+    filters.needsReverse || (reviewDesk && reviewFilter)
   );
   const emptyState = !status.roots.length ? (
     <div className="ui-empty-state">
@@ -581,6 +635,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
         type="button"
         onClick={() => {
           setSearch("");
+          setReviewFilter("");
           setFilters({
             rootId: undefined,
             collection: undefined,
@@ -615,6 +670,9 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     <div className="gal-page">
       <header className="gal-bar">
         <h1 className="gal-bar__title">{pageTitle}</h1>
+        {loraStage ? <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "lora-workspace" })}>
+          {loraWorkspace ? `${loraWorkspace.document.name} · ${loraWorkspace.document.version}` : "NAS 工作区"}
+        </button> : null}
         <span className="gal-bar__count">{status.total} images</span>
         <label className="gal-search">
           <IconSearch size={14} />
@@ -646,7 +704,19 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
             Training mode
           </button>
         </div> : null}
-        {!loraStage || loraStage === "lora-labels" ? (
+        {reviewDesk ? (
+          <select aria-label="审核标记筛选" value={reviewFilter}
+            onChange={(event) => setReviewFilter(event.target.value as typeof reviewFilter)}>
+            <option value="">全部图像</option>
+            <option value="flagged">全部待处理</option>
+            <option value="fix-tags">{REVIEW_LABELS["fix-tags"]}</option>
+            <option value="rerender">{REVIEW_LABELS.rerender}</option>
+          </select>
+        ) : null}
+        {reviewDesk ? <button type="button" className="ui-btn--sm" onClick={() => setEditingReviewCaption((value) => !value)}>
+          {editingReviewCaption ? "返回审核证据" : "编辑现有标注"}
+        </button> : null}
+        {!loraStage || reviewDesk ? (
           <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "rules" })}>
             <IconSliders size={14} /> {loraStage ? "标签规则" : "Rules"}
           </button>
@@ -670,6 +740,10 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
           <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "archive", operation: "restore" })}>
             恢复数据集
           </button>
+        ) : null}
+        {loraStage === "lora-train" ? (
+          <button type="button" className="ui-btn--sm" disabled={!selectionRootId && !selected.size}
+            onClick={() => setDialog({ kind: "training-preflight" })}>训练前检查</button>
         ) : null}
         {loraStage === "lora-train" ? (
           <button type="button" className="ui-btn--sm" disabled={!selectionRootId || selectingLocation}
@@ -803,7 +877,10 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
           />
         </main>
 
-        {asset && draft ? (
+        {showReviewEvidence && focusedId ? (
+          <LoraReviewPanel key={focusedId} id={focusedId} rootId={filters.rootId}
+            revision={detailToken} options={promptOptions} revealAll={prefs.revealAll} onChange={refreshReview} />
+        ) : asset && draft ? (
           <GalleryDetail
             key={asset.id}
             asset={asset}
@@ -859,6 +936,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
       ) : null}
       {dialog?.kind === "character-dataset" ? (
         <CharacterDatasetDialog
+          workspace={loraWorkspace}
           onClose={() => setDialog(null)}
           onAdded={(rootId, count) => {
             setFilters({ rootId, collection: undefined, minRating: 0, hasMetadata: undefined, needsReverse: false });
@@ -867,6 +945,20 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
             statusState.refresh();
           }}
         />
+      ) : null}
+      {dialog?.kind === "lora-workspace" ? (
+        <LoraWorkspaceDialog selected={loraWorkspace}
+          onUse={(workspace) => {
+            setLoraWorkspace(workspace);
+            window.localStorage.setItem("silverbench.loraWorkspace", workspace.folder);
+            setDialog(null);
+          }}
+          onImport={(rootId) => {
+            setFilters({ rootId, collection: undefined, minRating: 0, hasMetadata: undefined, needsReverse: false });
+            setSearch("");
+            statusState.refresh();
+          }}
+          onClose={() => setDialog(null)} />
       ) : null}
       {dialog?.kind === "character-render" ? (
         <CharacterRenderDialog
@@ -915,8 +1007,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
           ids={dialog.ids}
           mode={mode}
           options={dialog.options}
+          split={trainingSplit}
+          workspace={loraWorkspace}
           onClose={() => setDialog(null)}
         />
+      ) : null}
+      {dialog?.kind === "training-preflight" ? (
+        <TrainingPreflightDialog ids={selectedIds} rootId={filters.rootId} options={promptOptions}
+          split={trainingSplit} onSplitChange={setTrainingSplit} onClose={() => setDialog(null)} />
       ) : null}
       {viewerOpen && asset ? (
         <ImageViewer

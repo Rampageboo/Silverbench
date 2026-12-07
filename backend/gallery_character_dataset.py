@@ -64,7 +64,9 @@ def known_preset(model, rigs):
 
 def trigger_for(model):
     name = re.sub(r"[^a-z0-9]+", "_", model.stem.casefold()).strip("_")
-    return "sb_" + (name[:50] or "character")
+    if name:
+        return "sb_" + name[:50]
+    return "sb_" + hashlib.sha256(model.stem.casefold().encode("utf-8")).hexdigest()[:12]
 
 
 def inspect(library: GalleryLibrary, payload: dict) -> dict:
@@ -124,6 +126,12 @@ def normalized_setup(model, supplied, rigs, baseline):
     trigger = supplied.get("trigger", trigger_for(model))
     if not isinstance(trigger, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{1,63}", trigger):
         raise GalleryError("Use a trigger of 2–64 letters, numbers, underscores or hyphens.")
+    outfit_trigger = supplied.get("outfitTrigger", "")
+    if not isinstance(outfit_trigger, str) or (outfit_trigger and (
+        outfit_trigger.casefold() == trigger.casefold()
+        or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{1,63}", outfit_trigger)
+    )):
+        raise GalleryError("Choose a distinct outfit trigger of 2–64 letters, numbers, underscores or hyphens.")
     toon = supplied.get("toon", False)
     if type(toon) is not bool:
         raise GalleryError("Toon must be on or off.")
@@ -133,7 +141,7 @@ def normalized_setup(model, supplied, rigs, baseline):
     unshaded = set(previous_shader.get("unshaded_meshes", []))
     unshaded.add(setup["eyes"])
     unshaded.add(setup["landmarks"])
-    return setup | {
+    return ({**setup, "outfitTrigger": outfit_trigger} if outfit_trigger else setup) | {
         "toon": toon, "trigger": trigger, "collection": baseline.get("collection") if same_rig else None,
         "excludeMeshes": baseline.get("excludeMeshes", []) if same_rig else [],
         "maskCaption": mask_caption or "wearing an eye mask",
@@ -144,6 +152,10 @@ def normalized_setup(model, supplied, rigs, baseline):
 
 
 def start(library: GalleryLibrary, payload: dict) -> dict:
+    if payload.get("workspaceFolder"):
+        from backend.gallery_lora_workspace import bind_render
+
+        payload = bind_render(payload)
     folder = absolute(payload.get("roleFolder"), "character folder")
     model, cache = inspection_files(library, folder, payload.get("model"))
     file = cache / "inspection.json"
@@ -168,6 +180,8 @@ def start(library: GalleryLibrary, payload: dict) -> dict:
     if setup["toon"] and not toon:
         raise GalleryError("The configured NAS Toon module is unavailable.")
     request = {"model": str(model), "output": str(output), "setup": setup, "toonModule": str(toon) if toon else None}
+    if payload.get("workspaceFolder"):
+        request["sampleActions"] = payload["sampleActions"]
 
     def run(library, request, *, on_progress, cancelled):
         if not renderer._RENDER_LOCK.acquire(blocking=False):

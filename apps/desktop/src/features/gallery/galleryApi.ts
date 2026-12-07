@@ -125,7 +125,6 @@ export type GalleryCapabilities = JsonObject & {
   runtimeVerified: boolean;
   networkTransfers: boolean;
   cpuFallback: boolean;
-  pixaiVersion?: PixaiVersion;
   adapters: Record<
     string,
     {
@@ -141,7 +140,6 @@ export type GalleryCapabilities = JsonObject & {
   selectionBlockers: string[];
   unimplemented: string[];
 };
-export type PixaiVersion = "v0.9" | "v1.0";
 export type TaggerThresholds = Record<string, Partial<Record<"prompt" | "train", Record<string, number>>>>;
 export type GallerySettings = JsonObject & {
   wdModelPath?: string;
@@ -151,9 +149,7 @@ export type GallerySettings = JsonObject & {
   wdModelSha256?: string;
   wdTagsSha256?: string;
   deviceId?: number;
-  pixaiModelPath?: string;
   pixaiV10Directory?: string;
-  pixaiVersion?: PixaiVersion;
   modelThresholds?: TaggerThresholds;
   taggingLowLoad?: {
     enabled: boolean;
@@ -265,6 +261,7 @@ export type GalleryStatus = {
 };
 export type PromptOptions = {
   mode?: "prompt" | "train";
+  rootId?: string;
   trigger?: string;
   outfitTrigger?: string;
   removeTags?: string[];
@@ -282,8 +279,34 @@ export type AssetQuery = {
   minRating?: number;
   hasMetadata?: boolean;
   needsReverse?: boolean;
+  review?: "flagged" | LoraReviewKind;
   offset?: number;
   limit?: number;
+};
+export type LoraReviewKind = "fix-tags" | "rerender";
+export type LoraReviewFlag = { kind: LoraReviewKind; reason: string; source: "desktop" | "mcp"; updatedAt: string };
+export type LoraReviewEvidence = {
+  id: string;
+  filename: string;
+  missing: boolean;
+  contentRating: string | null;
+  original: {
+    caption: string;
+    source: "render" | "metadata" | "none";
+    tags: string[];
+    action?: string | null;
+    frame?: number | null;
+    camera?: string | null;
+    expression?: string | null;
+    parts: Record<string, boolean>;
+  };
+  models: Array<{
+    modelId: string; total: number; matched: number;
+    scores: Array<{ name: string; category: string; probability: number | null; selected: boolean }>;
+  }>;
+  captions: { noobai: string; anima: string };
+  trainingIssues?: { noobai: string[]; anima: string[] };
+  flags: LoraReviewFlag[];
 };
 export type GalleryPageResult = {
   items: GalleryAssetSummary[];
@@ -305,8 +328,45 @@ export type GalleryExportRequest = PromptOptions & {
   extension?: ".txt" | ".atxt";
   copyImages?: boolean;
   artifact?: "all" | "captions" | "json" | "csv" | "dataset";
+  validationFraction?: number;
+  splitSeed?: string;
+  workspaceFolder?: string;
 };
-export type GalleryExportResult = { count: number; destination: string; files: string[]; warnings: string[] };
+export type TrainingSplitOptions = { validationFraction: number; splitSeed: string };
+export type WorkspaceFormat = "noobai" | "anima";
+export type LoraWorkspaceDocument = {
+  name: string;
+  version: string;
+  profile: string;
+  sampleActions: number;
+  character: { blend: string; trigger: string; outfitTrigger: string };
+  paths: Record<"renders" | "archives" | "datasets" | "loras", string>;
+  profiles: Record<string, { prepare: string; train: string }>;
+};
+export type LoraWorkspace = {
+  folder: string; revision: string; document: LoraWorkspaceDocument;
+  machine: { id: string | null; gpu: string };
+  assignment: { prepare: string; train: string };
+  resolved: { roleFolder: string; model: string; render: string; archive: string;
+    datasets: Record<WorkspaceFormat, string>; loras: Record<WorkspaceFormat, string> };
+  status: { rendered: boolean; exported: Record<WorkspaceFormat, boolean> };
+};
+export type TrainingPreflightResult = {
+  total: number;
+  ready: number;
+  findings: { id: string; filename: string; issues: string[] }[];
+  models: Record<string, number>;
+  modelFingerprints: Record<string, { modelSha256: string; tagsSha256: string }> | null;
+  modelCheckError: string | null;
+  anomalies: Record<string, number>;
+  distributions: Record<string, Record<string, number>>;
+  similarCount: number;
+  similar: { first: string; second: string }[];
+  hints: string[];
+  split: Record<string, number>;
+  splitError: string | null;
+};
+export type GalleryExportResult = { count: number; destination: string; files: string[]; warnings: string[]; handoff?: string };
 export type GalleryAssetPatch = Partial<
   Pick<
     GalleryAsset,
@@ -383,6 +443,14 @@ export const galleryApi = {
   },
   asset: (id: string, signal?: AbortSignal) =>
     galleryRequest<GalleryAssetDetail>(assetPath(id), undefined, signal),
+  loraReviewEvidence: (id: string, payload: { rootId?: string; scoreQuery: string; options: PromptOptions }, signal?: AbortSignal) =>
+    galleryRequest<LoraReviewEvidence>(`${assetPath(id)}/lora-review/evidence`, payload, signal),
+  loraReviewRevision: (signal?: AbortSignal) =>
+    galleryRequest<{ revision: string }>("/lora-review/revision", undefined, signal),
+  flagLoraReview: (id: string, kind: LoraReviewKind, reason: string) =>
+    galleryRequest<{ flags: LoraReviewFlag[] }>(`${assetPath(id)}/lora-review/flag`, { kind, reason }),
+  resolveLoraReview: (id: string, flag: LoraReviewFlag) =>
+    galleryRequest<{ flags: LoraReviewFlag[] }>(`${assetPath(id)}/lora-review/resolve`, { kind: flag.kind, updatedAt: flag.updatedAt }),
   editAsset: (id: string, patch: GalleryAssetPatch, signal?: AbortSignal) =>
     galleryRequest<GalleryAssetDetail>(assetPath(id), patch, signal),
   preview: (id: string, options: PromptOptions = {}, signal?: AbortSignal) =>
@@ -396,12 +464,22 @@ export const galleryApi = {
   jobs: (signal?: AbortSignal) => galleryRequest<GalleryJob[]>("/jobs", undefined, signal),
   controlJob: (id: string, action: "pause" | "resume" | "cancel", signal?: AbortSignal) =>
     galleryRequest<GalleryJob>(`/jobs/${encodeURIComponent(id)}/${action}`, {}, signal),
-  process: (ids: string[], model: "wd" | "dataset" | "pixai_v09" | "pixai_v10" = "wd", signal?: AbortSignal) =>
+  process: (ids: string[], model: "wd" | "dataset" | "pixai_v10" = "wd", signal?: AbortSignal) =>
     galleryRequest<GalleryJob>("/process", { ids, model }, signal),
   summary: (ids: string[], options: PromptOptions = {}, signal?: AbortSignal) =>
     galleryRequest<GallerySummary>("/summary", { ids, options }, signal),
   export: (request: GalleryExportRequest, signal?: AbortSignal) =>
     galleryRequest<GalleryExportResult>("/export", request, signal),
+  trainingPreflight: (request: TrainingSplitOptions & { ids: string[]; rootId?: string; options: PromptOptions }, signal?: AbortSignal) =>
+    galleryRequest<TrainingPreflightResult>("/training-preflight", request, signal),
+  openLoraWorkspace: (folder: string, signal?: AbortSignal) =>
+    galleryRequest<LoraWorkspace>("/lora-workspace/open", { folder }, signal),
+  useLoraWorkspace: (folder: string) =>
+    galleryRequest<LoraWorkspace>("/lora-workspace/use", { folder }),
+  saveLoraWorkspace: (folder: string, revision: string, changes: Pick<LoraWorkspaceDocument, "version" | "profile" | "sampleActions" | "character" | "paths">) =>
+    galleryRequest<LoraWorkspace>("/lora-workspace/save", { folder, revision, changes }),
+  prepareLoraWorkspaceTraining: (folder: string, format: WorkspaceFormat) =>
+    galleryRequest<{ datasetConfig: string; weightsDirectory: string; count: number }>("/lora-workspace/prepare-training", { folder, format }),
   breakdown: (id: string, signal?: AbortSignal) =>
     galleryRequest<GalleryBreakdown>(`${assetPath(id)}/breakdown`, undefined, signal),
   workflow: (id: string, signal?: AbortSignal) =>

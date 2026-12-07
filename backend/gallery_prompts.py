@@ -1,7 +1,7 @@
 """Pure prompt conversion. Reading a record never edits metadata or reruns inference.
 
 Model scores are accepted as ``{model: {tags: [{name, category, probability}]}}``.
-All scores survive in ``modelTags`` and ``tags[].probabilities``; selection for
+All scores survive in ``modelTags``; selection for
 rendering is separate. Categories must come from a model or an explicit rule.
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ import re
 from collections import Counter
 from pathlib import Path
 from backend.gallery_inference import (
-    PIXAI_ADAPTERS, PIXAI_DEFAULT_VERSION, PIXAI_MODEL_ID, PIXAI_V10_MODEL_ID, PIXAI_V10_THRESHOLDS,
+    PIXAI_DEFAULT_VERSION, RETIRED_PIXAI_MODEL_ID, PIXAI_V10_MODEL_ID, PIXAI_V10_THRESHOLDS,
     RATING_NAMES, WD_MODEL_ID,
 )
 
@@ -126,8 +126,8 @@ def _options(options, rules):
     for field, default in (("pixaiVersion", PIXAI_DEFAULT_VERSION), ("modelThresholds", {}),
                            ("pixaiUniqueGeneral", True), ("trainingRating", "all")):
         result.setdefault(field, rules.get(field, default))
-    if result["pixaiVersion"] not in PIXAI_ADAPTERS:
-        raise ValueError("pixaiVersion must be v0.9 or v1.0")
+    if result["pixaiVersion"] != PIXAI_DEFAULT_VERSION:
+        raise ValueError("Only PixAI v1.0 is supported.")
     if type(result["pixaiUniqueGeneral"]) is not bool:
         raise ValueError("pixaiUniqueGeneral must be true or false")
     if result["trainingRating"] not in ("all", "safe"):
@@ -154,12 +154,6 @@ def _threshold(options, model, category):
     fallback = options["characterThreshold"] if category == "character" else options["generalThreshold"]
     default = PIXAI_V10_THRESHOLDS.get(category, fallback) if model == PIXAI_V10_MODEL_ID else fallback
     return custom.get(category, default)
-
-
-def _active_pixai(model_tags, options):
-    preferred = PIXAI_ADAPTERS[options["pixaiVersion"]][1]
-    alternate = PIXAI_V10_MODEL_ID if preferred == PIXAI_MODEL_ID else PIXAI_MODEL_ID
-    return preferred if model_tags.get(preferred) else alternate if model_tags.get(alternate) else None
 
 
 def _split_tags(text):
@@ -263,13 +257,19 @@ def _collect(record, options, rules, warnings):
     if not isinstance(model_tags, dict):
         raise ValueError("record.modelTags must be an object")
     model_names = []
-    active_pixai = _active_pixai(model_tags, options)
+    active_pixai = PIXAI_V10_MODEL_ID if model_tags.get(PIXAI_V10_MODEL_ID) else None
     for model, payload in model_tags.items():
+        # Inactive vocabularies must not set spelling, category, order or thresholds.
+        # Their complete scores remain in the original modelTags for review.
+        if model == RETIRED_PIXAI_MODEL_ID:
+            continue
+        if options["mode"] == "train" and isinstance(payload, dict) and (
+                payload.get("runtimeVerified") is False or payload.get("modelId", model) != model):
+            raise ValueError(f"Unverified or mismatched tagger result: {model}. Run tagging again.")
         values = _model_entries(payload)
         if not values:
             continue
-        if model not in (PIXAI_MODEL_ID, PIXAI_V10_MODEL_ID) or model == active_pixai:
-            model_names.append(model)
+        model_names.append(model)
         seen = set()
         for tag in values:
             if not isinstance(tag, dict):
@@ -277,10 +277,6 @@ def _collect(record, options, rules, warnings):
             name = tag.get("name", tag.get("tag"))
             if not isinstance(name, str):
                 raise ValueError("Model tag name must be a string")
-            # PixAI v0.9 has one unlabeled output. Preserve its score in
-            # modelTags, but it cannot be selected as a prompt token.
-            if not name and model == PIXAI_MODEL_ID:
-                continue
             if _key(name) in seen:
                 raise ValueError(f"Duplicate tag in model {model}: {name}")
             seen.add(_key(name))
@@ -346,7 +342,8 @@ def _collect(record, options, rules, warnings):
             probability, rating = max(ratings)
             eligible = rating in ("safe", "general") and probability >= _threshold(options, classifier, "rating")
         else:
-            eligible = record.get("contentRating") in ("safe", "general")
+            # The cached rating is last-writer-wins and may belong to an inactive model.
+            eligible = not model_tags and record.get("contentRating") in ("safe", "general")
         if not eligible:
             warnings.append("training_rating_filtered: image did not meet the safe rating requirement")
     return entries, metadata, eligible
@@ -411,7 +408,7 @@ def _recommendations(record, target, rules):
     return result
 
 
-def assemble_prompts(record: dict, options: dict | None = None, rules: dict | None = None) -> dict:
+def assemble_prompts(record: dict, options: dict | None = None, rules: dict | None = None, *, include_model_tags=True) -> dict:
     """Render two explicitly derived prompts, retaining exact original and edits.
 
     Explicit edit fields win, including empty strings. No generic quality token,
@@ -423,6 +420,25 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
     rules = load_rules() if rules is None else _validate_rules(copy.deepcopy(rules))
     options = _options(options, rules)
     warnings = []
+    training = options["mode"] == "train"
+    states, triggers, binding = [], [], []
+    if training:
+        from backend.gallery_training import caption_binding, strip_bound_tokens
+
+        options, binding = caption_binding(options, record)
+        context = record.get("trainingContext") or {}
+        states = [state for state in context.get("states", []) if state.strip()]
+        triggers = list(dict.fromkeys(value for value in (options["trigger"], options["outfitTrigger"]) if value))
+        warnings.extend(binding)
+        excluded = []
+        if "without cape" in states:
+            excluded.extend(("cape", "cloak", "capelet", "wearing cape", "wearing a cape"))
+        if "eyes fully visible" in states:
+            excluded.extend(("eye mask", "eyemask", "blindfold", "closed eyes"))
+        if context.get("background") == "transparent":
+            states.append("transparent background")
+            excluded.extend(("white background", "black background", "solid color background"))
+        options["removeTags"] = [*options.get("removeTags", []), *excluded]
     tags, metadata, eligible = _collect(record, options, rules, warnings)
     edits = record.get("userEdits", {})
     if edits is None:
@@ -431,6 +447,13 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
         raise ValueError("record.userEdits must be an object")
     selected = [tag for tag in tags if tag["selected"]]
     caption = _caption(record, options, selected, rules, warnings)
+    if training and caption and record.get("caption") == context.get("renderCaption"):
+        fixed = rules.get("fixedFeatures", []) if options["trainingKind"] == "character" else []
+        outfit = rules.get("outfitFeatures", []) if options["outfitTrigger"] else []
+        skipped = {_key(token) for token in (*fixed, *outfit, *rules.get("removeTags", []), *options.get("removeTags", []))}
+        caption = ", ".join(token for token in _split_tags(caption) if _key(token.rstrip(".")) not in skipped)
+    if training and caption:
+        caption = strip_bound_tokens(caption, triggers + states)
     order = list(rules.get("categoryOrder", _LEGACY_ORDER))
     if "style" not in order:
         order.insert(order.index("artist") + 1, "style")
@@ -438,7 +461,9 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
         order.append("meta")
     selected.sort(key=lambda t: order.index(t["category"]))
     result = {"tags": tags, "warnings": warnings, "eligibleForTraining": eligible,
-              "modelTags": copy.deepcopy(record.get("modelTags") or {}), "originalMetadata": copy.deepcopy(metadata)}
+              "bindingProblems": binding, "trainingTriggers": triggers, "originalMetadata": copy.deepcopy(metadata)}
+    if include_model_tags:
+        result["modelTags"] = copy.deepcopy(record.get("modelTags") or {})
     for target in ("noobai", "anima"):
         output_tags = list(selected)
         if options["mode"] == "prompt" and output_tags:
@@ -448,15 +473,16 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
             quality = [{"name": x, "category": "quality"} for x in rules.get("quality", {}).get(target, [])]
             output_tags = quality + [t for t in output_tags if t["category"] != "quality"]
         parts = [_format_tag(t["name"], t["category"], target, rules) for t in output_tags]
-        if options["mode"] == "train":
-            parts = [x.strip() for x in (options["trigger"], options["outfitTrigger"]) if x.strip()] + parts
+        if training:
+            supplied_keys = {_key(part) for part in triggers + states}
+            parts = [*triggers, *(part for part in parts if _key(part) not in supplied_keys), *states]
             if options["sourceTag"].strip():
                 parts.append(options["sourceTag"].strip())
         positive = ", ".join(dict.fromkeys(parts))
         if target == "anima" and caption:
             if options["captionStyle"] == "natural":
                 artists = [_format_tag(t["name"], "artist", target, rules) for t in output_tags if t["category"] in ("artist", "style")]
-                prefix = [x.strip() for x in (options["trigger"], options["outfitTrigger"]) if options["mode"] == "train" and x.strip()]
+                prefix = [*triggers, *states]
                 if options["mode"] == "train" and options["sourceTag"].strip():
                     prefix.append(options["sourceTag"].strip())
                 positive = " ".join([", ".join(prefix + artists), caption]).strip()

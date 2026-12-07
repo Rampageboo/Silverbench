@@ -12,8 +12,8 @@ import time
 
 from backend.app_settings import app_data_dir
 from backend.gallery_inference import (
-    PIXAI_ADAPTERS, PIXAI_DEFAULT_VERSION, PIXAI_MODEL_ID, PIXAI_V10_MODEL_ID, WD_MODEL_ID,
-    _sha256, load_wd_onnx, open_rgb, scored_tags,
+    PIXAI_DEFAULT_VERSION, PIXAI_V10_MODEL_ID, WD_MODEL_ID,
+    _sha256, load_wd_onnx, scored_tags,
 )
 
 PIXAI_V10_REVISION = "9fe10addf9326e292da8a85a98ea74cd91b41771"
@@ -26,8 +26,28 @@ PIXAI_V10_CONFIG_HASHES = {
 PIXAI_V10_CATEGORIES = {"general": 15043, "character": 8308, "style": 4917, "copyright": 2460, "meta": 145, "rating": 4}
 
 
-def runtime_directory():
-    return app_data_dir() / "runtime" / "gallery-taggers"
+def _runtime_python(directory):
+    return directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def runtime_directory(*, packaged=None):
+    relative = Path("runtime/gallery-taggers")
+    roaming = app_data_dir() / relative
+    local_data = os.environ.get("LOCALAPPDATA")
+    if os.name != "nt" or os.environ.get("RWB_APP_DATA") or not local_data:
+        return roaming
+    local = Path(local_data) / "RampageWorkbench" / relative
+    if packaged is None:
+        packaged = os.environ.get("RWB_PACKAGED") == "1"
+    preferred, alternate = (local, roaming) if packaged else (roaming, local)
+
+    def initialized(path):
+        return _runtime_python(path).is_file() and (path / "models-root.txt").is_file()
+
+    # Older versions could leave a working environment under either location.
+    if not initialized(preferred) and initialized(alternate):
+        return alternate
+    return preferred
 
 
 def settings_for_dataset(settings):
@@ -40,13 +60,11 @@ def settings_for_dataset(settings):
     models = _default_models_root() if not configured else ""
     taggers = Path(configured or (Path(models) / ".taggers" if models else ".taggers"))
     wd = taggers / "wd-eva02-large-tagger-v3"
-    pixai = taggers / "pixai-tagger-v0.9"
     # The dataset uses the specified EVA02 model even if gallery reverse uses a
     # different WD checkpoint or has no model configured.
-    config = {key: settings[key] for key in ("deviceId", "pixaiModelPath", "pixaiV10Directory", "pixaiVersion") if key in settings}
-    config["pixaiModelPath"] = config.get("pixaiModelPath") or str(pixai / "model_v0.9.pth")
+    config = {key: settings[key] for key in ("deviceId", "pixaiV10Directory") if key in settings}
     config["pixaiV10Directory"] = config.get("pixaiV10Directory") or str(taggers / "pixai-tagger-v1.0")
-    config["pixaiVersion"] = config.get("pixaiVersion", PIXAI_DEFAULT_VERSION)
+    config["pixaiVersion"] = PIXAI_DEFAULT_VERSION
     config.update(wdModelId=WD_MODEL_ID, wdProfile="wd-v3",
                   wdModelPath=str(wd / "model.onnx"), wdTagsPath=str(wd / "selected_tags.csv"))
     if settings.get("wdModelId") == WD_MODEL_ID:
@@ -56,8 +74,29 @@ def settings_for_dataset(settings):
     return config
 
 
+def model_fingerprints(config, *, pixai_only=False):
+    """Read the installed artifacts once for each queue run or export preflight."""
+    v10 = Path(config["pixaiV10Directory"])
+    sources = {PIXAI_V10_MODEL_ID: (v10 / "model.safetensors", v10 / "config.json")}
+    if not pixai_only:
+        sources[WD_MODEL_ID] = (Path(config["wdModelPath"]), Path(config["wdTagsPath"]))
+
+    def digest(path):
+        if not path.is_absolute() or not path.is_file():
+            raise FileNotFoundError(f"Tagger artifact is unavailable: {path}")
+        before = path.stat()
+        result = _sha256(path)
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError(f"Tagger artifact changed while checking SHA-256: {path}")
+        return result
+
+    return {model: {"modelSha256": digest(weights), "tagsSha256": digest(labels)}
+            for model, (weights, labels) in sources.items()}
+
+
 def tagger_python():
-    default = runtime_directory() / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    default = _runtime_python(runtime_directory())
     return Path(os.environ.get("YWB_TAGGER_PYTHON") or (str(default) if default.is_file() else sys.executable))
 
 
@@ -75,11 +114,9 @@ def dataset_capabilities(settings):
         return any((site / package).is_dir() or (site / (package + ".py")).is_file() for site in externals)
 
     wd = (Path(config["wdModelPath"]), Path(config["wdTagsPath"]))
-    v09 = Path(config["pixaiModelPath"])
     v10 = Path(config["pixaiV10Directory"])
     table = {
         "dataset_wd": (WD_MODEL_ID, wd, ("onnxruntime", "numpy", "PIL")),
-        "pixai_v09": (PIXAI_MODEL_ID, (v09, v09.with_name("tags_v0.9_13k.json")), ("torch", "torchvision", "timm")),
         "pixai_v10": (PIXAI_V10_MODEL_ID, tuple(v10 / name for name in PIXAI_V10_FILES),
                       ("torch", "torchvision", "timm", "transformers", "safetensors")),
     }
@@ -105,48 +142,6 @@ def pixai_device(torch, config):
     if torch.cuda.get_device_capability(device)[0] >= 12 and "sm_120" not in torch.cuda.get_arch_list():
         raise RuntimeError("CUDA runtime lacks sm_120 support for RTX 50-series. Install the local gallery tagger environment.")
     return device
-
-
-def load_pixai_v09(config):
-    # Architecture, preprocessing and label ordering from the author's v0.9
-    # handler. Construct the encoder locally instead of fetching its hub config.
-    import timm
-    import torch
-    from torchvision import transforms
-
-    weights = Path(config["pixaiModelPath"])
-    tags_path = weights.with_name("tags_v0.9_13k.json")
-    if not weights.is_absolute() or not weights.is_file() or not tags_path.is_file():
-        raise ValueError(f"Configure PixAI v0.9 weights and adjacent labels: {weights}")
-    device = pixai_device(torch, config)
-    tag_info = json.loads(tags_path.read_text(encoding="utf-8"))
-    names = tag_info["tag_map"]
-    general = tag_info["tag_split"]["gen_tag_count"]
-    if len(names) != 13461 or set(names.values()) != set(range(13461)):
-        raise ValueError("PixAI v0.9 labels must have 13461 unique, contiguous indices")
-    schema = [(name, "general" if idx < general else "character")
-              for name, idx in sorted(names.items(), key=lambda item: item[1])]
-    torch.set_num_threads(min(torch.get_num_threads(), 8))
-    encoder = timm.create_model("eva02_large_patch14_448", pretrained=False,
-                                global_pool="avg", num_classes=0, img_size=448, ref_feat_shape=(32, 32))
-    head = torch.nn.Module()
-    head.head = torch.nn.Sequential(torch.nn.Linear(1024, len(schema)))
-    model = torch.nn.Sequential(encoder, head)
-    model.load_state_dict(torch.load(weights, weights_only=True, map_location="cpu"), assign=True)
-    model.to(device=device, dtype=torch.float32).eval()
-    model_digest, tags_digest = _sha256(weights), _sha256(tags_path)
-    transform = transforms.Compose([transforms.Resize((448, 448)), transforms.ToTensor(),
-                                    transforms.Normalize(mean=[0.5] * 3, std=[0.5] * 3)])
-
-    def predict(image_path):
-        with torch.inference_mode():
-            tensor = transform(open_rgb(image_path)).unsqueeze(0).to(device)
-            probabilities = head.head(encoder(tensor)).sigmoid()[0].cpu().tolist()
-        return {"modelId": PIXAI_MODEL_ID, "adapter": "pixai_v09", "provider": "CUDA",
-                "runtimeVerified": True, "modelSha256": model_digest, "tagsSha256": tags_digest,
-                "tags": scored_tags(schema, probabilities)}
-
-    return predict
 
 
 def pixai_v10_labels(config_path):
@@ -203,8 +198,8 @@ def load_pixai_v10(config):
 class DatasetTagger:
     """One worker/model, many images, with cancellation while waiting for a reply."""
 
-    def __init__(self, adapter, config):
-        python = str(tagger_python())
+    def __init__(self, adapter, config, *, python=None):
+        python = str(python or tagger_python())
         self.process = subprocess.Popen([python, "-m", "backend.gallery_dataset_tagging"],
                                         cwd=Path(__file__).resolve().parent.parent,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -231,11 +226,14 @@ class DatasetTagger:
         self.process.stdin.write(json.dumps(value) + "\n")
         self.process.stdin.flush()
 
-    def reply(self, running):
-        deadline = time.monotonic() + 300
+    def reply(self, running, *, initializing=True):
+        # Startup hashes and loads multi-GB weights, sometimes over a NAS.
+        timeout = 900 if initializing else 300
+        deadline = time.monotonic() + timeout
         while running():
             if time.monotonic() >= deadline:
-                raise RuntimeError("The GPU tagger exceeded five minutes without a reply.")
+                phase = "model initialization" if initializing else "image inference"
+                raise RuntimeError(f"GPU tagger {phase} timed out after {timeout} seconds.")
             try:
                 line = self.replies.get(timeout=0.25)
             except Empty:
@@ -250,7 +248,7 @@ class DatasetTagger:
 
     def predict(self, path, running):
         self._send({"imagePath": str(path)})
-        message = self.reply(running)
+        message = self.reply(running, initializing=False)
         return message["result"] if message is not None else None
 
     def close(self):
@@ -269,8 +267,7 @@ def _main():
     try:
         request = json.loads(sys.stdin.readline())
         adapter = request["adapter"]
-        load = {"wd_onnx": load_wd_onnx, "pixai_v09": load_pixai_v09, "pixai_v10": load_pixai_v10,
-                "pixai": load_pixai_v09}[adapter]
+        load = {"wd_onnx": load_wd_onnx, "pixai_v10": load_pixai_v10, "pixai": load_pixai_v10}[adapter]
         predict = load(request["config"])
         send({"ready": True})
         for line in sys.stdin:

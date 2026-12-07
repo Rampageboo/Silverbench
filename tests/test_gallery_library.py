@@ -187,7 +187,8 @@ def test_export_selected_only_both_prompt_versions_and_no_overwrite(library, tmp
     make_image(folder / "other.png", "blue")
     scan(library, folder)
     asset_id = next(r["id"] for r in library.list_assets()["items"] if r["filename"] == "fox.png")
-    library.edit_asset(asset_id, {"notes": "manual note", "personalTags": ["favorite"], "rating": 4})
+    library.edit_asset(asset_id, {"notes": "manual note", "personalTags": ["favorite"], "rating": 4,
+                                  "userEdits": {"positive": "fox, portrait"}})
     destination = tmp_path / "export"
     destination.mkdir()
     before = original.read_bytes()
@@ -239,6 +240,9 @@ def test_training_dataset_prepares_each_caption_before_loading_the_next_record(l
     destination = tmp_path / "training"
     destination.mkdir()
 
+    for asset_id in ids:
+        library.edit_asset(asset_id, {"userEdits": {"positive": "fox, standing pose"}})
+
     asset = library.asset
     assemble = gallery_prompts.assemble_prompts
     pending = []
@@ -255,7 +259,7 @@ def test_training_dataset_prepares_each_caption_before_loading_the_next_record(l
     monkeypatch.setattr(library, "asset", load_one)
     monkeypatch.setattr(gallery_prompts, "assemble_prompts", render_one)
     result = library.export({
-        "ids": ids, "destination": str(destination), "mode": "train", "artifact": "dataset", "copyImages": True
+        "ids": ids, "destination": str(destination), "mode": "train", "trigger": "fox", "artifact": "dataset", "copyImages": True
     })
 
     assert not pending
@@ -484,3 +488,73 @@ def test_settings_validation_preserves_last_valid_config(library):
         with pytest.raises((GalleryError, ValueError)):
             library.save_settings(invalid)
     assert library.get_settings() == {"wdModelId": "actual-model"}
+
+
+def test_gallery_page_reads_display_paths_in_two_queries(library, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    folder_a, folder_b = tmp_path / "images-a", tmp_path / "images-b"
+    make_image(folder_a / "fox.png")
+    folder_b.mkdir()
+    (folder_b / "fox-copy.png").write_bytes((folder_a / "fox.png").read_bytes())
+    scan(library, folder_a)
+    second = library.add_root(str(folder_b), "nas")
+    library.run_job(second["job"]["id"])
+    asset_id = library.list_assets()["items"][0]["id"]
+    with library.connection() as db:
+        db.execute("UPDATE paths SET missing=1 WHERE path=?", (str(folder_a / "fox.png"),))
+    original = library.connection
+    seen = []
+
+    @contextmanager
+    def connection():
+        with original() as db:
+            db.set_trace_callback(seen.append)
+            yield db
+
+    monkeypatch.setattr(library, "connection", connection)
+    page = library.list_assets(root_id=second["id"], limit=20)
+    assert page["total"] == 1
+    assert page["items"][0]["id"] == asset_id
+    assert page["items"][0]["filename"] == "fox-copy.png"
+    assert page["items"][0]["source"] == "nas"
+    assert not page["items"][0]["missing"]
+    assert len([query for query in seen if query.strip().upper().startswith("SELECT")]) == 2
+
+
+def test_concurrent_thumbnail_requests_decode_once_and_keep_asset_validation(library, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from backend import gallery_library
+
+    folder = tmp_path / "images"
+    source = folder / "fox.png"
+    make_image(source)
+    scan(library, folder)
+    asset_id = library.list_assets()["items"][0]["id"]
+    opens = []
+    original = gallery_library.Image.open
+
+    def counted(path, *args, **kwargs):
+        opens.append(path)
+        return original(path, *args, **kwargs)
+
+    def without_metadata(*args, **kwargs):
+        raise AssertionError("thumbnail requests must not construct full gallery metadata")
+
+    monkeypatch.setattr(gallery_library.Image, "open", counted)
+    monkeypatch.setattr(library, "asset", without_metadata)
+    arrivals = Barrier(8)
+
+    def request(_):
+        arrivals.wait(timeout=5)
+        return library.thumbnail(asset_id)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(request, range(8)))
+    assert all(p == results[0] and p.is_file() for p in results) and len(opens) == 1
+    assert library.thumbnail(asset_id) == results[0] and len(opens) == 1
+    orphan = "1" * 64
+    (library.thumbnails / f"{orphan}.jpg").write_bytes(b"old cache")
+    with pytest.raises(KeyError):
+        library.thumbnail(orphan)

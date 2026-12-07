@@ -27,9 +27,10 @@ Copy-Tree "backend" "backend"
 Copy-Tree "backend_api" "backend_api"
 Copy-Tree "tools\blender-gallery" "tools\blender-gallery"
 Copy-Tree "yoloworkbench_mcp" "yoloworkbench_mcp"
-New-Item -ItemType Directory -Force (Join-Path $app "apps\desktop"), (Join-Path $app "packaging") | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $app "apps\desktop"), (Join-Path $app "packaging"), (Join-Path $app "config") | Out-Null
 Copy-Item (Join-Path $repo "apps\desktop\backend.config.json") (Join-Path $app "apps\desktop\")
 Copy-Item (Join-Path $repo "packaging\bootstrap.py"), (Join-Path $repo "packaging\requirements.lock.txt") (Join-Path $app "packaging\")
+Copy-Item -LiteralPath (Join-Path $repo "config\gallery_rules.json") -Destination (Join-Path $app "config\gallery_rules.json")
 
 # AniMocap engine: the built CLI and Maxine bridge, the Python adapters and setup scripts.
 $engineBuild = Join-Path $repo "engines\animocap\build\windows-ninja"
@@ -55,6 +56,16 @@ if ($actual -ne $pythonSha256) { throw "Python archive hash mismatch: $actual" }
 & (Join-Path $env:SystemRoot "System32\tar.exe") -xzf $archive -C $stage
 if ($LASTEXITCODE) { throw "could not extract Python" }
 if (-not (Test-Path (Join-Path $stage "python\python.exe"))) { throw "unexpected Python archive layout" }
+
+# Import from the staged app with the bundled interpreter to check that an
+# installed gallery can read its defaults without a source checkout.
+Push-Location -LiteralPath $app
+try {
+    & (Join-Path $stage "python\python.exe") -E -c "from backend.gallery_prompts import load_rules; load_rules()"
+    if ($LASTEXITCODE -ne 0) { throw "staged gallery rules could not be loaded" }
+} finally {
+    Pop-Location
+}
 
 $size = [math]::Round(((Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
 Write-Host "Staged $stage ($size MB)"

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from backend.gallery_prompts import assemble_prompts, load_rules, summarize_records
-from backend.gallery_inference import PIXAI_MODEL_ID, get_capabilities
+from backend.gallery_inference import RETIRED_PIXAI_MODEL_ID, get_capabilities
 
 
 def tagged(*entries):
@@ -36,14 +36,14 @@ def test_union_intersection_and_thresholds_reuse_unfiltered_scores():
     assert record == before
 
 
-def test_pixai_unlabeled_output_is_preserved_without_becoming_a_prompt_tag():
+def test_retired_pixai_history_is_preserved_without_entering_training():
     record = {"modelTags": {
         "wd": tagged(("tree", "general", .50)),
-        PIXAI_MODEL_ID: tagged(("", "general", .99), ("tree", "general", .46)),
+        RETIRED_PIXAI_MODEL_ID: tagged(("", "general", .99), ("tree", "general", .46)),
     }}
     result = assemble_prompts(record, {"mode": "train", "trigger": "subject"})
     assert result["modelTags"] == record["modelTags"]
-    assert {tag["name"] for tag in result["tags"] if tag["selected"]} == {"tree"}
+    assert not any(tag["selected"] for tag in result["tags"])
 
 
 def test_explicit_blank_and_per_target_edits_win_without_rewriting():
@@ -148,7 +148,10 @@ def test_invalid_custom_rules_rejected(tmp_path):
         load_rules(path)
 
 
-def test_readiness_never_claims_unconfigured_models_work(monkeypatch):
+def test_readiness_never_claims_unconfigured_models_work(monkeypatch, tmp_path):
+    # Isolate both the separate tagger environment and the NAS model discovery.
+    monkeypatch.setenv("YWB_TAGGER_PYTHON", str(tmp_path / "empty" / "Scripts" / "python.exe"))
+    monkeypatch.setenv("YWB_TAGGER_MODELS_ROOT", str(tmp_path / "missing-models"))
     monkeypatch.setattr("backend.gallery_inference._package_available", lambda _: False)
     result = get_capabilities()
     assert result["available"] is False

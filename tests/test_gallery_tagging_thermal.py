@@ -53,7 +53,7 @@ def test_low_load_cools_between_batches(monkeypatch):
 
 
 def _setup(library, tmp_path, monkeypatch):
-    adapters = {name: {"ready": True} for name in ("wd_onnx", "dataset_wd", "pixai_v09", "pixai_v10")}
+    adapters = {name: {"ready": True} for name in ("wd_onnx", "dataset_wd", "pixai_v10")}
     monkeypatch.setattr(gallery_inference, "get_capabilities", lambda config: {"adapters": adapters})
     library.save_settings({"autoReverse": False, "taggingLowLoad": {"enabled": True}})
     images = tmp_path / "album"
@@ -79,6 +79,10 @@ def test_hot_tagger_is_closed_and_resume_only_processes_missing_labels(tmp_path,
     temperature = 55
     calls = []
     closed = []
+    stamp = {"modelSha256": "1" * 64, "tagsSha256": "2" * 64}
+    monkeypatch.setattr(gallery_dataset_tagging, "model_fingerprints", lambda *args, **kwargs: {
+        WD_MODEL_ID: stamp, PIXAI_V10_MODEL_ID: stamp
+    })
     monkeypatch.setattr(thermal, "TEMPERATURE_POLL_SECONDS", 0)
     monkeypatch.setattr(thermal, "hottest_nvidia_gpu_c", lambda: temperature)
 
@@ -98,7 +102,8 @@ def test_hot_tagger_is_closed_and_resume_only_processes_missing_labels(tmp_path,
             calls.append(previous)
             assert running()
             return {"modelId": WD_MODEL_ID if self.adapter == "wd_onnx" else PIXAI_V10_MODEL_ID,
-                    "runtimeVerified": True, "tags": []}
+                    **stamp,
+                    "runtimeVerified": True, "tags": [{"name": "tree", "category": "general", "probability": .8}]}
 
         def close(self):
             closed.append(self.adapter)
@@ -106,8 +111,12 @@ def test_hot_tagger_is_closed_and_resume_only_processes_missing_labels(tmp_path,
     monkeypatch.setattr(gallery_dataset_tagging, "DatasetTagger", Worker)
     library = GalleryLibrary(directory, autostart=False)
     ids = _setup(library, tmp_path, monkeypatch)
+    # A stale empty array and an unverified result must both be recomputed.
+    library._store_inference(ids[0], {"modelId": WD_MODEL_ID, "runtimeVerified": True, "tags": []})
+    library._store_inference(ids[1], {"modelId": WD_MODEL_ID, "runtimeVerified": False,
+                                     "tags": [{"name": "stale", "category": "general", "probability": .9}]})
     job_id = library.process(ids, "dataset")["id"]
-    queued_id = library.process(ids, "pixai_v09")["id"]
+    queued_id = library.process(ids, "pixai_v10")["id"]
     _mark_running(library, job_id)
     library._run_dataset_tag_job(job_id)
 
@@ -136,6 +145,51 @@ def test_hot_tagger_is_closed_and_resume_only_processes_missing_labels(tmp_path,
     recovered.close()
 
 
+def test_label_checksum_change_refreshes_only_the_affected_model(tmp_path, monkeypatch):
+    library = GalleryLibrary(tmp_path / "library", autostart=False)
+    ids = _setup(library, tmp_path, monkeypatch)[:1]
+    wd = {"modelSha256": "a" * 64, "tagsSha256": "b" * 64}
+    old_pixai = {"modelSha256": "c" * 64, "tagsSha256": "d" * 64}
+    new_pixai = {**old_pixai, "tagsSha256": "e" * 64}
+    monkeypatch.setattr(thermal, "hottest_nvidia_gpu_c", lambda: 55)
+    monkeypatch.setattr(gallery_dataset_tagging, "model_fingerprints", lambda *args, **kwargs: {
+        WD_MODEL_ID: wd, PIXAI_V10_MODEL_ID: new_pixai
+    })
+
+    def scores(model, stamp):
+        return {"modelId": model, **stamp, "runtimeVerified": True,
+                "tags": [{"name": "tree", "category": "general", "probability": .8}]}
+
+    library._store_inference(ids[0], scores(WD_MODEL_ID, wd))
+    library._store_inference(ids[0], scores(PIXAI_V10_MODEL_ID, old_pixai))
+    calls = []
+
+    class Worker:
+        def __init__(self, adapter, config):
+            calls.append(adapter)
+
+        def reply(self, running):
+            return {"ready": True}
+
+        def predict(self, path, running):
+            return scores(PIXAI_V10_MODEL_ID, new_pixai)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(gallery_dataset_tagging, "DatasetTagger", Worker)
+    job_id = library.process(ids, "dataset")["id"]
+    _mark_running(library, job_id)
+    library._run_dataset_tag_job(job_id)
+    assert _job(library, job_id)["status"] == "completed"
+    assert calls == ["pixai_v10"]
+    assert library.asset(ids[0])["modelTags"][WD_MODEL_ID] == scores(WD_MODEL_ID, wd)
+    with library.connection() as db:
+        row = db.execute("SELECT model_id,scores FROM model_tag_history WHERE asset_id=?", (ids[0],)).fetchone()
+    assert row["model_id"] == PIXAI_V10_MODEL_ID and old_pixai["tagsSha256"] in row["scores"]
+    library.close()
+
+
 def test_lost_sensor_pauses_manual_wd_before_launch(tmp_path, monkeypatch):
     library = GalleryLibrary(tmp_path / "library", autostart=False)
     ids = _setup(library, tmp_path, monkeypatch)
@@ -158,7 +212,7 @@ def test_interrupted_tagging_is_not_automatically_requeued_on_restart(tmp_path, 
     library = GalleryLibrary(directory, autostart=False)
     ids = _setup(library, tmp_path, monkeypatch)
     job_id = library.process(ids, "dataset")["id"]
-    queued_id = library.process(ids, "pixai_v09")["id"]
+    queued_id = library.process(ids, "pixai_v10")["id"]
     _mark_running(library, job_id)
     library.close()
 

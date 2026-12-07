@@ -11,8 +11,9 @@ from PIL import Image
 
 from backend import gallery_character_render as renderer
 from backend.gallery_character_dataset import MARKER, absolute
-from backend.gallery_library import GalleryError, _digest
+from backend.gallery_library import GalleryError, _digest, validate_training_caption, validate_training_source
 from backend.gallery_prompts import assemble_prompts, gallery_rules
+from backend.gallery_training import has_verified_model_pair, installed_training_models, training_problems
 
 ARCHIVE = "dataset-archive.json"
 FORMAT = 1
@@ -151,8 +152,11 @@ def seal(library, payload, *, on_progress, cancelled):
     if not isinstance(caption_options, dict):
         raise GalleryError("Training caption rules must be an object.")
     options = {"trigger": setup["trigger"], **caption_options, "mode": "train"}
-    rules = gallery_rules(library.get_settings())
+    settings = library.get_settings()
+    rules = gallery_rules(settings)
+    installed = None
     shots = []
+    batches = {}
     matched = set()
     copy_hash = _digest(model)
     with TemporaryDirectory(dir=archive.parent, prefix=".seal-") as temporary:
@@ -166,9 +170,9 @@ def seal(library, payload, *, on_progress, cancelled):
             if cancelled.is_set():
                 raise renderer.RenderCancelled()
             path = dataset / local_name(name, ".png")
+            validate_training_source(path, batches, blender=True)
             row = read_json(path.with_suffix(".json"))
-            if (row["file"] != name or row["recipe"]["signature"] != signature or not row["shot"]["qa"]["accepted"]
-                    or row["sha256"] != item["sha256"] or _digest(path) != item["sha256"]):
+            if row["recipe"]["signature"] != signature or row["sha256"] != item["sha256"]:
                 raise GalleryError(f"Original and render receipt disagree: {name}")
             if geometry := row["recipe"]["rule"].get("sourceFull"):
                 base = read_json((dataset / local_name(geometry, ".png")).with_suffix(".json"))
@@ -177,11 +181,19 @@ def seal(library, payload, *, on_progress, cancelled):
             try:
                 record = library.asset(item["sha256"])
             except KeyError:
-                record = {"caption": source_text.rstrip("\r\n")}
-            rendered = assemble_prompts(record, options=options, rules=rules)
+                record = {"id": item["sha256"], "caption": source_text.rstrip("\r\n")}
+            record = library.training_record(record, source=path)
+            rendered = assemble_prompts(record, options=options, rules=rules, include_model_tags=False)
             if not rendered["eligibleForTraining"]:
                 continue
             captions = {form: rendered[form]["positive"].rstrip() + "\n" for form in ("noobai", "anima")}
+            for form, text in captions.items():
+                validate_training_caption(name, text)
+                if rendered[form]["source"] != "user" and installed is None and has_verified_model_pair(record):
+                    installed = installed_training_models(settings)
+                issues = training_problems(record, rendered, form, *(installed or (None, None)))
+                if issues:
+                    raise GalleryError(f"{name} ({form}): " + "; ".join(issues))
             row.update(id=path.stem, pixelHash=pixel_hash(path), sourceCaption=source_text, captions=captions,
                        captionHashes={form: text_hash(text) for form, text in captions.items()},
                        annotations={key: record.get(key) for key in ("caption", "notes", "personalTags", "userEdits")},
@@ -191,6 +203,7 @@ def seal(library, payload, *, on_progress, cancelled):
             raise GalleryError("Select only accepted images in this completed dataset.")
         if not shots:
             raise GalleryError("No accepted images match the current training rating filter.")
+        library.require_review_clear(row["sha256"] for row in shots)
         copy = package / "source.blend"
         report = work / "build.json"
         blender = renderer._blender()
@@ -260,6 +273,7 @@ def restore(library, payload, *, on_progress, cancelled):
         if row["id"] != Path(row["file"]).stem:
             raise GalleryError(f"The shot ID and the filename disagree: {row['file']}")
         for form in ("noobai", "anima"):
+            validate_training_caption(row["file"], row["captions"][form])
             if text_hash(row["captions"][form]) != row["captionHashes"][form]:
                 raise GalleryError(f"{form} caption checksum failed: {row['file']}")
     with TemporaryDirectory(dir=output.parent, prefix=".restore-") as temporary:
@@ -316,6 +330,7 @@ def restore(library, payload, *, on_progress, cancelled):
                     "shots": verified, "verified": True})
         if cancelled.is_set():
             raise renderer.RenderCancelled()
+        library.require_review_clear(row["sha256"] for row in shots if "sha256" in row)
         result.rename(output)
     return {"operation": "restore", "archive": str(archive), "output": str(output),
             "count": len(verified), "verified": True, "mismatches": []}

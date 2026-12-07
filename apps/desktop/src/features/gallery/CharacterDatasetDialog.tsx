@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { PathField } from "../../components/PathField";
 import { usePollingJob } from "../../hooks/usePollingJob";
 import { Dialog } from "./GalleryDialogs";
-import { galleryRequest } from "./galleryApi";
+import { galleryRequest, type LoraWorkspace } from "./galleryApi";
 import { errorText } from "./useGallery";
 
 type Setup = {
@@ -16,6 +16,7 @@ type Setup = {
   eyes: string;
   landmarks: string;
   trigger: string;
+  outfitTrigger?: string;
   toon: boolean;
 };
 
@@ -84,12 +85,16 @@ function lastSession(): Session {
 
 export function CharacterDatasetDialog({
   onClose,
-  onAdded
+  onAdded,
+  workspace
 }: {
   onClose: () => void;
   onAdded: (rootId: string, count: number) => void;
+  workspace?: LoraWorkspace;
 }) {
-  const [paths, setPaths] = useState(lastSession);
+  const [paths, setPaths] = useState<Session>(() => workspace ? {
+    roleFolder: workspace.resolved.roleFolder, outputFolder: workspace.resolved.render, model: workspace.resolved.model
+  } : lastSession());
   const [inspection, setInspection] = useState<Inspection>();
   const [setup, setSetup] = useState<Setup>();
   const [job, setJob] = useState<Job>();
@@ -120,16 +125,17 @@ export function CharacterDatasetDialog({
   }, []);
 
   useEffect(() => {
-    try { window.localStorage.setItem(STORAGE, JSON.stringify(paths)); }
+    try { if (!workspace) window.localStorage.setItem(STORAGE, JSON.stringify(paths)); }
     catch { /* preferences only */ }
-  }, [paths]);
+  }, [paths, workspace]);
 
   const onPollError = useCallback((reason: unknown) => setError(errorText(reason)), []);
   usePollingJob({ job, pollMs: 550, getJob, onUpdate: setJob, onError: onPollError, onTerminal: finish });
 
   async function launch(model: string, profile: Setup) {
     const next = await galleryRequest<Job>("/character-datasets/start", {
-      roleFolder: paths.roleFolder.trim(), outputFolder: paths.outputFolder.trim(), model, setup: profile
+      roleFolder: paths.roleFolder.trim(), outputFolder: paths.outputFolder.trim(), model, setup: profile,
+      workspaceFolder: workspace?.folder
     });
     setPaths((previous) => ({ ...previous, model, jobId: next.id }));
     setJob(next);
@@ -148,7 +154,8 @@ export function CharacterDatasetDialog({
           roleFolder: paths.roleFolder.trim(), model: paths.model || undefined
         });
         setInspection(found);
-        setSetup(found.setup);
+        setSetup(found.setup && workspace ? { ...found.setup, trigger: workspace.document.character.trigger,
+          outfitTrigger: workspace.document.character.outfitTrigger } : found.setup);
         if (found.confirmed && found.model && found.setup) await launch(found.model, found.setup);
       }
     } catch (reason) {
@@ -204,7 +211,8 @@ export function CharacterDatasetDialog({
             </button>
           ) : null}
           <button type="button" className="ui-btn--solid" onClick={() => void submit()}
-            disabled={locked || !paths.roleFolder.trim() || !paths.outputFolder.trim()
+            disabled={locked || Boolean(workspace && workspace.machine.id !== workspace.assignment.prepare)
+              || !paths.roleFolder.trim() || !paths.outputFolder.trim()
               || Boolean(inspection && !inspection.model && !paths.model)
               || Boolean(inspection?.model && setup && (!setup.head || !setup.detail || !setup.trigger.trim()))}>
             {working ? "正在读取角色包…" : startLabel}
@@ -212,8 +220,9 @@ export function CharacterDatasetDialog({
         </>
       }
     >
-      <PathField label="角色文件夹" value={paths.roleFolder} onChange={chooseFolder} disabled={locked} />
-      <PathField label="输出文件夹" value={paths.outputFolder} disabled={locked}
+      {workspace ? <p>{workspace.document.name} · {workspace.document.version} · 前 {workspace.document.sampleActions} 个身体动作 · {workspace.assignment.prepare}</p> : null}
+      <PathField label="角色文件夹" value={paths.roleFolder} onChange={chooseFolder} disabled={locked || Boolean(workspace)} />
+      <PathField label="输出文件夹" value={paths.outputFolder} disabled={locked || Boolean(workspace)}
         onChange={(outputFolder) => {
           setPaths((previous) => ({ ...previous, outputFolder, jobId: undefined }));
           setJob(undefined);
@@ -222,7 +231,7 @@ export function CharacterDatasetDialog({
       {inspection && inspection.files.length > 1 ? (
         <label className="gal-field">
           主 .blend
-          <select value={inspection.model ?? paths.model ?? ""} disabled={locked} onChange={(event) => {
+          <select value={inspection.model ?? paths.model ?? ""} disabled={locked || Boolean(workspace)} onChange={(event) => {
             setPaths({ ...paths, model: event.target.value });
             setInspection({ files: inspection.files });
             setSetup(undefined);
@@ -248,12 +257,17 @@ export function CharacterDatasetDialog({
             </label>
             <label className="gal-field">
               角色触发词
-              <input value={setup.trigger} spellCheck={false} onChange={(event) => setSetup({ ...setup, trigger: event.target.value })} />
+              <input value={setup.trigger} spellCheck={false} disabled={Boolean(workspace)} onChange={(event) => setSetup({ ...setup, trigger: event.target.value })} />
             </label>
             {field("head", "头部锚点", rig.bones)}
             {field("detail", "特写锚点", rig.bones)}
             {field("left", "左肩朝向参考", rig.bones, true)}
             {field("right", "右肩朝向参考", rig.bones, true)}
+            <label className="ui-field">
+              <span className="ui-field__label">服装触发词（可选）</span>
+              <input value={setup.outfitTrigger ?? ""} spellCheck={false} disabled={Boolean(workspace)}
+                onChange={(event) => setSetup({ ...setup, outfitTrigger: event.target.value })} />
+            </label>
             {field("mask", "眼罩网格", rig.meshes, true)}
             {field("eyes", "眼部网格", rig.meshes, true)}
             {field("landmarks", "双眼可见性参考网格", rig.meshes, true)}

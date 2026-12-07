@@ -66,6 +66,30 @@ class GalleryTools:
         details["modelTags"] = record.get("modelTags") or {}
         return _shrink(data, max(256, min(int(max_edge), 2048))), details
 
+    def lora_review_list(self, root_id, query, review, offset, limit) -> dict[str, Any]:
+        payload = self.backend.get_json(
+            "/api/gallery/assets",
+            {"rootId": root_id, "q": query, "review": review, "offset": offset,
+             "limit": max(1, min(limit, 100))},
+        )
+        result = {"total": payload["total"], "offset": payload.get("offset", offset),
+                  "items": [_brief(item) for item in payload["items"]]}
+        if root_id is None:
+            result["roots"] = self.backend.get_json("/api/gallery/status")["roots"]
+        return result
+
+    def lora_review_view(self, asset_id, root_id, score_query, max_edge, options):
+        path = f"/api/gallery/assets/{quote(asset_id, safe='')}"
+        evidence = self.backend.post_json(path + "/lora-review/evidence", {
+            "rootId": root_id, "scoreQuery": score_query, "scoreLimit": 15, "options": options or {},
+        })
+        data = self.backend.get_bytes(path + "/image")
+        return _shrink(data, max(256, min(int(max_edge), 2048))), evidence
+
+    def lora_review_mark(self, asset_id, kind, reason) -> dict[str, Any]:
+        return self.backend.post_json(f"/api/gallery/assets/{quote(asset_id, safe='')}/lora-review/flag",
+                                      {"kind": kind, "reason": reason, "source": "mcp"})
+
     def describe(
         self,
         asset_id: str,

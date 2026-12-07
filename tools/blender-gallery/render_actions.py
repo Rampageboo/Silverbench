@@ -161,7 +161,16 @@ def read_completed(sidecar, image, recipe):
         prior = json.loads(sidecar.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return False
-    return prior.get("recipe") == recipe and prior.get("sha256") == digest(image)
+    if not isinstance(prior, dict) or prior.get("recipe") != recipe or prior.get("sha256") != digest(image):
+        return False
+    if "training_batch" in recipe or ("signature" in recipe and not recipe.get("overlay")):
+        caption = prior.get("caption")
+        text = image.with_suffix(".txt")
+        if not isinstance(caption, str) or not caption.strip() or not text.is_file():
+            return False
+        if text.read_text(encoding="utf-8").rstrip("\r\n") != caption:
+            raise ValueError(f"Caption differs from render receipt. Preserve edits and reconcile before resuming: {text}")
+    return True
 
 
 def place_camera(legacy, rule, yaw, pitch, lens, rng):

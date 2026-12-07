@@ -234,7 +234,7 @@ class McpStdioContractTests(unittest.IsolatedAsyncioTestCase):
                 response = await session.list_tools()
 
         tools = {tool.name: tool for tool in response.tools}
-        self.assertEqual(len(tools), 27)
+        self.assertEqual(len(tools), 34)
         self.assertEqual(
             set(tools),
             {
@@ -257,6 +257,13 @@ class McpStdioContractTests(unittest.IsolatedAsyncioTestCase):
                 "gallery_search",
                 "gallery_view_image",
                 "gallery_describe",
+                "lora_review_list",
+                "lora_review_view",
+                "lora_review_mark",
+                "lora_workspace",
+                "lora_workspace_render",
+                "lora_workspace_export",
+                "lora_workspace_prepare_training",
                 "get_image_pool_backup_stats",
                 "find_image_pool_duplicates",
                 "inspect_pt_model",
@@ -278,6 +285,11 @@ class McpStdioContractTests(unittest.IsolatedAsyncioTestCase):
             "set_image_status",
             "export_dataset",
             "gallery_describe",
+            "lora_review_mark",
+            "lora_workspace",
+            "lora_workspace_render",
+            "lora_workspace_export",
+            "lora_workspace_prepare_training",
             "review_image_with_api",
         }
         for name, tool in tools.items():

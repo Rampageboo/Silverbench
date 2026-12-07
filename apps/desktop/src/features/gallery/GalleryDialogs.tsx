@@ -7,6 +7,7 @@ import {
   type GalleryExportRequest,
   type GalleryExportResult,
   type GallerySummary,
+  type LoraWorkspace,
   type PromptOptions
 } from "./galleryApi";
 import {
@@ -604,14 +605,18 @@ export function ExportDialog({
   ids,
   mode,
   options,
+  split,
+  workspace,
   onClose
 }: {
   ids: string[];
   mode: GalleryMode;
   options: PromptOptions;
+  split?: { validationFraction: number; splitSeed: string };
+  workspace?: LoraWorkspace;
   onClose: () => void;
 }) {
-  const [destination, setDestination] = useState("");
+  const [destination, setDestination] = useState(workspace?.resolved.datasets.anima ?? "");
   const [format, setFormat] = useState<"noobai" | "anima">("anima");
   const [extension, setExtension] = useState<".txt" | ".atxt">(".atxt");
   const [artifact, setArtifact] = useState<NonNullable<GalleryExportRequest["artifact"]>>(
@@ -629,6 +634,8 @@ export function ExportDialog({
       setResult(
         await galleryApi.export({
           ...options,
+          workspaceFolder: workspace?.folder,
+          ...(mode === "train" && copyImages && (artifact === "dataset" || artifact === "all") ? split : undefined),
           ids,
           destination: destination.trim(),
           format,
@@ -683,6 +690,13 @@ export function ExportDialog({
   }
 
   const tomlNote = copyImages && (artifact === "dataset" || (mode === "train" && artifact === "all"));
+  function chooseFormat(value: "noobai" | "anima") {
+    setFormat(value);
+    if (workspace) {
+      setDestination(workspace.resolved.datasets[value]);
+      setExtension(value === "noobai" ? ".txt" : ".atxt");
+    }
+  }
   return (
     <Dialog
       title={`Export ${ids.length} images`}
@@ -697,7 +711,8 @@ export function ExportDialog({
             type="button"
             className="ui-btn--solid"
             onClick={() => void submit()}
-            disabled={busy || !destination.trim() || !ids.length}
+            disabled={busy || !destination.trim() || !ids.length
+              || Boolean(workspace && workspace.machine.id !== workspace.assignment.prepare)}
           >
             {busy ? "Exporting…" : `Export ${ids.length} images`}
           </button>
@@ -708,16 +723,19 @@ export function ExportDialog({
         label="Destination folder"
         value={destination}
         onChange={setDestination}
-        hint={tomlNote ? "Must be an empty folder (dataset.toml is written)" : undefined}
+        disabled={Boolean(workspace)}
+        hint={tomlNote ? (split?.validationFraction
+          ? `空目录 · 验证集 ${Math.round(split.validationFraction * 100)}% · 种子 ${split.splitSeed}`
+          : "Must be an empty folder (dataset.toml is written)") : undefined}
       />
       <div className="ui-field-row">
         <div className="ui-field">
           <span className="ui-field__label">Format</span>
           <div className="ui-seg">
-            <button type="button" aria-pressed={format === "noobai"} onClick={() => setFormat("noobai")}>
+            <button type="button" aria-pressed={format === "noobai"} onClick={() => chooseFormat("noobai")}>
               NoobAI
             </button>
-            <button type="button" aria-pressed={format === "anima"} onClick={() => setFormat("anima")}>
+            <button type="button" aria-pressed={format === "anima"} onClick={() => chooseFormat("anima")}>
               Anima
             </button>
           </div>
@@ -731,6 +749,7 @@ export function ExportDialog({
                 type="button"
                 aria-pressed={extension === value}
                 onClick={() => setExtension(value)}
+                disabled={Boolean(workspace)}
               >
                 {value}
               </button>
@@ -742,7 +761,7 @@ export function ExportDialog({
         <span className="ui-field__label">Output</span>
         <div className="ui-seg gal-seg-wrap">
           {mode === "train" ? (
-            <button type="button" aria-pressed={artifact === "dataset"} onClick={() => {
+            <button type="button" aria-pressed={artifact === "dataset"} disabled={Boolean(workspace)} onClick={() => {
               setArtifact("dataset");
               setCopyImages(true);
             }}>
@@ -762,6 +781,7 @@ export function ExportDialog({
               type="button"
               aria-pressed={artifact === value}
               onClick={() => setArtifact(value)}
+              disabled={Boolean(workspace)}
             >
               {label}
             </button>
@@ -772,6 +792,7 @@ export function ExportDialog({
         <input
           type="checkbox"
           checked={copyImages}
+          disabled={Boolean(workspace)}
           onChange={(event) => {
             const checked = event.target.checked;
             setCopyImages(checked);
