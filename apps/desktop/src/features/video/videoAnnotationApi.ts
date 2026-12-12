@@ -344,12 +344,7 @@ export async function prefetchAnnotationFrame(workspaceRoot: string, videoPath: 
 
 export async function loadVideoAnnotationManifest(workspaceRoot: string, video: VideoSource) {
   const relativePath = videoManifestRelativePath(video);
-  let text: string;
-  try {
-    text = await readTextFile(workspaceRoot, relativePath);
-  } catch {
-    return createVideoAnnotationManifest(video);
-  }
+  const text = await readTextFile(workspaceRoot, relativePath, { allowMissing: true });
   if (!text.trim()) return createVideoAnnotationManifest(video);
   try {
     return normalizeVideoAnnotationManifest(JSON.parse(text), video);

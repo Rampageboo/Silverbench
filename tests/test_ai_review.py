@@ -259,7 +259,7 @@ def test_main_application_mounts_api_and_preserves_health(monkeypatch, tmp_path,
     monkeypatch.setenv("RWB_APP_DATA", str(tmp_path / "app-data"))
     main = importlib.import_module("backend_api.main")
     with TestClient(main.app) as client:
-        assert client.get("/health").json()["apiSchemaVersion"] == 26
+        assert client.get("/health").json()["apiSchemaVersion"] == main.API_SCHEMA_VERSION
         assert client.get("/api/ai/settings").json()["cloud_enabled"] is False
         opened = client.post("/api/workspace/open", json={"workspaceRoot": str(workspace.root)})
         assert opened.status_code == 200

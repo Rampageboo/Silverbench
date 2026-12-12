@@ -1,4 +1,4 @@
-import { listDatasetFiles, writeFileBase64, writeTextFile } from "../../api";
+import { listDatasetFiles, readTextFile, writeFileBase64, writeTextFile } from "../../api";
 import { classificationClassNameForPath } from "../dataset-review/datasetCore";
 import type { MergeTask } from "./mergeApi";
 import {
@@ -46,6 +46,11 @@ async function collectBackendSourceFiles(rootPath: string, out: Map<string, File
 }
 
 async function copySourceFileToBackend(rootPath: string, path: string, source: FileSource) {
+  if (source.kind === "backend" && IMAGE_EXTENSIONS.has(ext(path))) {
+    const { readFileBase64 } = await import("../../api");
+    await writeFileBase64(rootPath, path, await readFileBase64(source.root, source.path));
+    return;
+  }
   const blob = await sourceBlob(source);
   if (blob.type.startsWith("text/") || /\.(txt|yaml|yml|json|csv)$/i.test(path)) {
     await writeTextFile(rootPath, path, await blob.text());
@@ -97,7 +102,6 @@ export async function mergeDatasets(options: {
 
     const normalizedSourceFiles = normalizeDatasetRoot(sourceFiles, task);
     const entries = sortPaths([...normalizedSourceFiles.keys()]).map((path) => [path, normalizedSourceFiles.get(path)!] as const);
-    const pathPlan = new Map<string, string>();
 
     if (task === "detect") {
       const yamlPath = findDatasetYamlPath(normalizedSourceFiles as Map<string, unknown>);
@@ -107,7 +111,7 @@ export async function mergeDatasets(options: {
     }
     log.push(`\n${source.name}: ${entries.length} file(s), prefix ${prefix}`);
 
-    for (const [path] of entries) {
+    for (const [path, fileSource] of entries) {
       if (!IMAGE_EXTENSIONS.has(ext(path))) continue;
       const destination =
         task === "classify"
@@ -123,13 +127,16 @@ export async function mergeDatasets(options: {
         }
         continue;
       }
-      pathPlan.set(path, destination);
+      copyTasks.push({ path, destination, fileSource, sourceName: source.name });
       reserved.add(destination.toLowerCase());
       if (task === "detect") {
         trainLines.push(destination);
         const labelDestination = trainLabelPathForImage(destination);
         const labelSource = labelSourceForImage(path, normalizedSourceFiles as Map<string, unknown>);
-        if (labelSource) pathPlan.set(labelSource, labelDestination);
+        if (labelSource) copyTasks.push({
+          path: labelSource, destination: labelDestination,
+          fileSource: normalizedSourceFiles.get(labelSource)!, sourceName: source.name
+        });
         else {
           copyTasks.push({ path: `${path} (empty label)`, destination: labelDestination, fileSource: { kind: "text", text: "" }, sourceName: source.name });
           stats.emptyLabels += 1;
@@ -138,15 +145,11 @@ export async function mergeDatasets(options: {
         reserved.add(labelDestination.toLowerCase());
       }
     }
-
-    for (const [path, fileSource] of entries) {
-      const destination = pathPlan.get(path);
-      if (!destination) continue;
-      copyTasks.push({ path, destination, fileSource, sourceName: source.name });
-    }
   }
 
-  if (task === "detect" && yamlCandidates.length) {
+  if (task === "detect" && existing.has("data.yaml")) {
+    log.push("Kept target data.yaml. Verify the source classes match its class order.");
+  } else if (task === "detect" && yamlCandidates.length && trainLines.length) {
     copyTasks.unshift({
       path: yamlCandidates[0].path,
       destination: "data.yaml",
@@ -160,15 +163,9 @@ export async function mergeDatasets(options: {
     log.push("WARNING no data.yaml found in sources.");
   }
 
-  if (task === "detect") {
-    copyTasks.push({
-      path: "generated train.txt",
-      destination: "train.txt",
-      fileSource: { kind: "text", text: `${trainLines.join("\n")}${trainLines.length ? "\n" : ""}` },
-      sourceName: "merge"
-    });
-  }
-
+  const previousList = targetFiles.find((path) => path.toLowerCase() === "train.txt");
+  const previousText = previousList && trainLines.length ? await readTextFile(targetRoot, previousList) : "";
+  const failedPaths = new Set<string>();
   const total = copyTasks.length;
   log.push(`\nCopying ${total} file(s)...`);
   onProgress?.({ value: 0, total, detail: total ? `Copying 0 / ${total}...` : "Nothing to copy." });
@@ -185,10 +182,28 @@ export async function mergeDatasets(options: {
         log.push(`RENAMED ${copyTask.path} -> ${copyTask.destination}`);
       }
     } catch (err) {
+      failedPaths.add(copyTask.destination);
       stats.failed += 1;
       log.push(`FAILED ${copyTask.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
     onProgress?.({ value: index + 1, total, detail: copyTask.destination });
+  }
+
+  // Append only completed pairs. A failed image or label must never enter the training list.
+  const completed = trainLines.filter((path) =>
+    !failedPaths.has(path) && !failedPaths.has(trainLabelPathForImage(path))
+  );
+  if (completed.length) {
+    const separator = previousText && !previousText.endsWith("\n") ? "\n" : "";
+    const outputList = previousList || "train.txt";
+    try {
+      await writeTextFile(targetRoot, outputList, previousText + separator + completed.join("\n") + "\n");
+      stats.copied += 1;
+      log.push(`Added ${completed.length} image/label pairs to ${outputList}.`);
+    } catch (error) {
+      stats.failed += 1;
+      log.push(`FAILED ${outputList}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   const classNote = task === "classify" ? `, no class ${stats.noClass}` : "";

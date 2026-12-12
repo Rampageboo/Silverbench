@@ -24,3 +24,16 @@ export function updateVideoCaptureSegment(
   next.interval = Math.max(0.001, Number(next.interval) || 0.001);
   return next;
 }
+
+/** Use enabled workspace ranges as export ranges in the source's time base. */
+export function captureSegmentsFromManifest(
+  segments: readonly { enabled: boolean; startMs: number; endMs: number }[],
+  duration: number,
+  interval: number
+): VideoSegment[] {
+  return segments.filter((segment) => segment.enabled).map(({ startMs, endMs }) => {
+    const start = clamp(startMs / 1000, 0, duration);
+    const end = clamp(endMs / 1000, start, duration);
+    return { start, end, interval };
+  });
+}

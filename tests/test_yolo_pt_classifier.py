@@ -66,7 +66,7 @@ class YoloPtClassifierTests(unittest.TestCase):
             self.assertEqual(result["top"]["className"], "Map")
             self.assertAlmostEqual(result["top"]["confidence"], 0.92)
             self.assertEqual(len(result["predictions"]), 2)
-            self.assertEqual(captured["predict"]["source"], str(image))
+            self.assertEqual(Path(captured["predict"]["source"]), image)
             self.assertEqual(captured["predict"]["device"], "cpu")
         finally:
             if previous is None:

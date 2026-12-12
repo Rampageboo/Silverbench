@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { workspaceAbsolute } from "../../workspace/layout";
 import { PathField } from "../../components/PathField";
 import { IconClose } from "../../ui/icons";
 import { listWorkspaceVideos, type VideoItem } from "../video/videoCaptureApi";
@@ -122,7 +123,11 @@ export function NewTakeDialog({ workspaceRoot, onClose, onCreated }: Props) {
             {videos?.map((video) => {
               const index = selected.indexOf(video.path);
               return (
-                <label key={video.path} className={`mc-video-row${index >= 0 ? " is-selected" : ""}`}>
+                <label
+                  key={video.path}
+                  className={`mc-video-row${index >= 0 ? " is-selected" : ""}`}
+                  data-explorer-path={workspaceAbsolute(workspaceRoot, video.path)}
+                >
                   <input type="checkbox" checked={index >= 0} onChange={() => toggle(video.path)} />
                   <span className="mc-video-row__name">{video.name}</span>
                   <span className="mc-muted">
@@ -194,21 +199,25 @@ export function NewTakeDialog({ workspaceRoot, onClose, onCreated }: Props) {
           </label>
         </div>
         {vlm ? (
-          <PathField
-            label="Appearance reference"
-            kind="file"
-            value={reference}
-            onChange={setReference}
-            filters={[{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }]}
-          />
+          <div data-explorer-path={reference.trim() ? workspaceAbsolute(workspaceRoot, reference.trim()) : undefined}>
+            <PathField
+              label="Appearance reference"
+              kind="file"
+              value={reference}
+              onChange={setReference}
+              filters={[{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }]}
+            />
+          </div>
         ) : null}
-        <PathField
-          label="Character profile"
-          kind="file"
-          value={profile}
-          onChange={setProfile}
-          filters={[{ name: "JSON", extensions: ["json"] }]}
-        />
+        <div data-explorer-path={profile.trim() ? workspaceAbsolute(workspaceRoot, profile.trim()) : undefined}>
+          <PathField
+            label="Character profile"
+            kind="file"
+            value={profile}
+            onChange={setProfile}
+            filters={[{ name: "JSON", extensions: ["json"] }]}
+          />
+        </div>
       </div>
     </Dialog>
   );

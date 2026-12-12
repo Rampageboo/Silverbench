@@ -430,7 +430,7 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
         states = [state for state in context.get("states", []) if state.strip()]
         triggers = list(dict.fromkeys(value for value in (options["trigger"], options["outfitTrigger"]) if value))
         warnings.extend(binding)
-        excluded = []
+        excluded = list(context.get("partExcludedTags", []))
         if "without cape" in states:
             excluded.extend(("cape", "cloak", "capelet", "wearing cape", "wearing a cape"))
         if "eyes fully visible" in states:
@@ -451,9 +451,13 @@ def assemble_prompts(record: dict, options: dict | None = None, rules: dict | No
         fixed = rules.get("fixedFeatures", []) if options["trainingKind"] == "character" else []
         outfit = rules.get("outfitFeatures", []) if options["outfitTrigger"] else []
         skipped = {_key(token) for token in (*fixed, *outfit, *rules.get("removeTags", []), *options.get("removeTags", []))}
+        if "partStates" in context:
+            skipped.update(_key(token) for token in triggers + states)
         caption = ", ".join(token for token in _split_tags(caption) if _key(token.rstrip(".")) not in skipped)
-    if training and caption:
+    if training and caption and "partStates" not in context:
         caption = strip_bound_tokens(caption, triggers + states)
+    elif training and caption:
+        caption = strip_bound_tokens(caption, triggers)
     order = list(rules.get("categoryOrder", _LEGACY_ORDER))
     if "style" not in order:
         order.insert(order.index("artist") + 1, "style")

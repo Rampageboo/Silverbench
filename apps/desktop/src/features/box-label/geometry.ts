@@ -31,6 +31,7 @@ export type DragState =
       handle: DragHandle;
       start: ImagePixelPoint;
       startRect: ImageRect;
+      originalBox: api.LabelBox;
       moved: boolean;
     };
 
@@ -330,18 +331,24 @@ export function drawBoxes(
   selected: number | null,
   classes: api.LabelClass[] = []
 ) {
+  if (!boxes.length) return;
+  ctx.font = "12px Segoe UI";
+  const labels = new Map<number, { text: string; width: number }>();
   boxes.forEach((box, index) => {
     const isSelected = selected === index;
     const color = classBoxColor(box.classId, isSelected);
-    drawImageRect(ctx, display, boxToRect(box), color, false, isSelected ? 3 : 2);
     const rect = boxToCanvasRect(boxToRect(box), display);
-    const label = classNameFor(classes, box.classId);
-    ctx.font = "12px Segoe UI";
-    const labelWidth = Math.ceil(ctx.measureText(label).width) + 12;
+    strokeCanvasRect(ctx, rect, color, false, isSelected ? 3 : 2);
+    let label = labels.get(box.classId);
+    if (!label) {
+      const text = classNameFor(classes, box.classId);
+      label = { text, width: Math.ceil(ctx.measureText(text).width) + 12 };
+      labels.set(box.classId, label);
+    }
     ctx.fillStyle = "rgba(2, 6, 23, 0.92)";
-    ctx.fillRect(rect.x1, Math.max(0, rect.y1 - 18), Math.max(28, labelWidth), 18);
+    ctx.fillRect(rect.x1, Math.max(0, rect.y1 - 18), Math.max(28, label.width), 18);
     ctx.fillStyle = "#ffffff";
-    ctx.fillText(label, rect.x1 + 5, Math.max(12, rect.y1 - 5));
+    ctx.fillText(label.text, rect.x1 + 5, Math.max(12, rect.y1 - 5));
     if (selected === index) drawCornerHandles(ctx, rect);
   });
 }
@@ -397,6 +404,8 @@ export function drawProposals(
 ) {
   if (!proposals.length) return;
   ctx.save();
+  ctx.font = "11px monospace";
+  const widths = new Map<string, number>();
   proposals.forEach((p) => {
     const isSelected = p.id === selectedId;
     const color = isSelected ? "#f59e0b" : "#fb923c";
@@ -412,13 +421,16 @@ export function drawProposals(
     ctx.lineWidth = isSelected ? 3 : 2;
     ctx.strokeRect(cr.x1, cr.y1, cr.x2 - cr.x1, cr.y2 - cr.y1);
     ctx.setLineDash([]);
-    ctx.font = "11px monospace";
     const name =
       p.classId != null
         ? classNameFor(classes, p.classId)
         : (p.classKey || "proposal");
     const label = `${name} ${Math.round(p.confidence * 100)}%`;
-    const labelWidth = Math.ceil(ctx.measureText(label).width) + 8;
+    let labelWidth = widths.get(label);
+    if (labelWidth === undefined) {
+      labelWidth = Math.ceil(ctx.measureText(label).width) + 8;
+      widths.set(label, labelWidth);
+    }
     const labelY = Math.max(0, cr.y1 - 17);
     ctx.fillStyle = "rgba(2, 6, 23, 0.92)";
     ctx.fillRect(cr.x1, labelY, Math.max(28, labelWidth), 16);
@@ -492,7 +504,16 @@ export function drawImageRect(
   dashed: boolean,
   lineWidth = 2
 ) {
-  const canvasRect = boxToCanvasRect(rect, display);
+  strokeCanvasRect(ctx, boxToCanvasRect(rect, display), color, dashed, lineWidth);
+}
+
+function strokeCanvasRect(
+  ctx: CanvasRenderingContext2D,
+  canvasRect: ImageRect,
+  color: string,
+  dashed: boolean,
+  lineWidth: number
+) {
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineWidth = lineWidth;

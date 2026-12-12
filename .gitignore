@@ -201,6 +201,8 @@ yolo_app_settings.json
 *.pt
 *.onnx
 models/
+# The desktop model catalog contains source code, not user model assets.
+!apps/desktop/src/features/models/
 media/
 image_pool/
 detect_labels/

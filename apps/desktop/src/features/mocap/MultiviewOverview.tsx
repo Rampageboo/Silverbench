@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { workspaceAbsolute } from "../../workspace/layout";
 import { videoFrameUrl } from "../video/videoCaptureApi";
 import type { PoseData } from "./mocapApi";
 import { canvasColors, drawSkeleton, fitCanvas } from "./mocapCanvas";
@@ -33,6 +34,7 @@ export function MultiviewOverview({
           key={tile.id ?? "fused"}
           type="button"
           className="mc-overview__tile"
+          data-explorer-path={tile.video ? workspaceAbsolute(workspaceRoot, tile.video) : undefined}
           onClick={() => onOpen(tile.id)}
         >
           <OverviewFrame workspaceRoot={workspaceRoot} tile={tile} />

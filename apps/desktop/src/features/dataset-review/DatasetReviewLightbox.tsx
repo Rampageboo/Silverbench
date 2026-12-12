@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { datasetImageUrl } from "./datasetAssets";
 import type { DatasetPair } from "./datasetCore";
@@ -138,6 +139,7 @@ export function DatasetReviewLightbox({
         </div>
         <div
           className="image-preview-stage"
+          data-explorer-path={datasetRoot ? workspaceAbsolute(datasetRoot, pair.imagePath) : undefined}
           ref={stageRef}
           onWheel={(event) => {
             event.preventDefault();

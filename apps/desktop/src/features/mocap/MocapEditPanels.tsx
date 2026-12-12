@@ -274,7 +274,8 @@ export function BlenderFramesPanel({
   onToggle,
   onAddRange,
   onClear,
-  onExport
+  onExport,
+  outputPath
 }: {
   frames: number[];
   frame: number;
@@ -284,6 +285,7 @@ export function BlenderFramesPanel({
   onAddRange: () => void;
   onClear: () => void;
   onExport: () => void;
+  outputPath?: string;
 }) {
   return (
     <div className="mc-edit">
@@ -306,7 +308,7 @@ export function BlenderFramesPanel({
       <div className="mc-inline">
         <span className="mc-muted">{frames.length} frames selected</span>
         <span className="mc-spacer" />
-        <button type="button" onClick={onExport} disabled={!frames.length || busy}>
+        <button type="button" onClick={onExport} disabled={!frames.length || busy} data-explorer-path={outputPath}>
           Export to Blender
         </button>
       </div>

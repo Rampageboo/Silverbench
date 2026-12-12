@@ -4,6 +4,7 @@ import { aiRequest } from "../ai-review/aiApi";
 import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 import type { LoraTab } from "../../types/tools";
 import {
+  IconClose,
   IconDownload,
   IconEye,
   IconEyeOff,
@@ -18,6 +19,8 @@ import {
   GalleryApiError,
   galleryApi,
   type AssetQuery,
+  type AssetSort,
+  type AssetSelectionQuery,
   type GalleryJob,
   type PromptOptions,
   type TrainingSplitOptions,
@@ -35,8 +38,8 @@ import {
 import { CharacterRenderDialog } from "./CharacterRenderDialog";
 import { CharacterDatasetDialog } from "./CharacterDatasetDialog";
 import { DatasetArchiveDialog, type ArchiveOperation } from "./DatasetArchiveDialog";
-import { GalleryDetail } from "./GalleryDetail";
-import { LoraReviewPanel, REVIEW_LABELS } from "./LoraReviewPanel";
+import { GalleryDetail, type DetailSection } from "./GalleryDetail";
+import { LoraReviewPanel, REVIEW_LABELS, type ReviewSection } from "./LoraReviewPanel";
 import { TrainingPreflightDialog } from "./TrainingPreflightDialog";
 import { LoraWorkspaceDialog } from "./LoraWorkspaceDialog";
 import { GRID_GAP, GRID_PADDING, GalleryGrid } from "./GalleryGrid";
@@ -44,7 +47,6 @@ import { GalleryNav, type GalleryFilters } from "./GalleryNav";
 import {
   DEFAULT_RULES,
   buildPromptOptions,
-  collectLocationSelection,
   draftFromAsset,
   draftPatch,
   isActiveJob,
@@ -61,6 +63,11 @@ import "./gallery.css";
 type Props = { active?: boolean; onReady?: () => void; mode?: GalleryMode; loraStage?: LoraTab };
 
 const PREFS_KEY = "ywb.gallery.prefs";
+const DEFAULT_FILTERS: GalleryFilters = { rootId: undefined, collection: undefined, minRating: 0,
+  hasMetadata: undefined, needsReverse: false };
+
+type SelectionScope = "range" | "results" | "location";
+
 
 type Prefs = { mode: GalleryMode; rules: GalleryRules; revealAll: boolean; tileSize: number };
 
@@ -107,6 +114,10 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   const reviewDesk = loraStage === "lora-labels";
   const [reviewFilter, setReviewFilter] = useState<NonNullable<AssetQuery["review"]> | "">("");
   const [editingReviewCaption, setEditingReviewCaption] = useState(false);
+  const [reviewSection, setReviewSection] = useState<ReviewSection>("flags");
+  const [detailSection, setDetailSection] = useState<DetailSection>("organize");
+  const [detailFormat, setDetailFormat] = useState<"noobai" | "anima">("noobai");
+  const [previewCollapsed, setPreviewCollapsed] = useState(false);
   const [trainingSplit, setTrainingSplit] = useState<TrainingSplitOptions>({ validationFraction: 0, splitSeed: "silverbench" });
   const [loraWorkspace, setLoraWorkspace] = useState<LoraWorkspace>();
   const showReviewEvidence = reviewDesk && !editingReviewCaption;
@@ -116,22 +127,24 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
 
   useEffect(() => {
     if (!active || !loraStage || loraWorkspace) return;
-    const folder = window.localStorage.getItem("silverbench.loraWorkspace");
+    let folder: string | null;
+    try { folder = window.localStorage.getItem("silverbench.loraWorkspace"); }
+    catch { return; }
     if (!folder) return;
     const controller = new AbortController();
-    galleryApi.openLoraWorkspace(folder, controller.signal).then(setLoraWorkspace).catch(() => {});
+    galleryApi.openLoraWorkspace(folder, controller.signal).then((workspace) => {
+      if (!controller.signal.aborted) setLoraWorkspace(workspace);
+    }).catch((error) => {
+      if (!controller.signal.aborted) showToast(`LoRA 工作区未恢复 · ${errorText(error)}`, { variant: "error" });
+    });
     return () => controller.abort();
-  }, [active, loraStage, loraWorkspace]);
+  }, [active, loraStage, loraWorkspace, showToast]);
 
   const [search, setSearch] = useState("");
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const [sort, setSort] = useState<AssetSort>("newest");
   const debouncedSearch = useDebouncedValue(search.trim(), 300);
-  const [filters, setFilters] = useState<GalleryFilters>({
-    rootId: undefined,
-    collection: undefined,
-    minRating: 0,
-    hasMetadata: undefined,
-    needsReverse: false
-  });
+  const [filters, setFilters] = useState(DEFAULT_FILTERS);
   const [listToken, setListToken] = useState(0);
   const [detailToken, setDetailToken] = useState(0);
   const [focus, setFocus] = useState<{ id: string; index: number } | null>(null);
@@ -139,12 +152,12 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   /** Keyboard moved onto a position whose chunk is still loading. */
   const [pendingFocusIndex, setPendingFocusIndex] = useState<number | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const [selectingLocation, setSelectingLocation] = useState(false);
-  const locationRequest = useRef<AbortController | null>(null);
+  const [selecting, setSelecting] = useState<SelectionScope | null>(null);
+  const selectionRequest = useRef<{ controller: AbortController; scope: SelectionScope } | null>(null);
   const selectionRootId = active && loraStage === "lora-train" ? filters.rootId : undefined;
   const selectionRootRef = useRef(selectionRootId);
   selectionRootRef.current = selectionRootId;
-  const anchorIndexRef = useRef<number | null>(null);
+  const anchorRef = useRef<{ id: string; index: number } | null>(null);
   const [drafts, setDrafts] = useState<Record<string, AssetDraft>>({});
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -161,13 +174,16 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     }
   }, [prefs]);
 
+  const cancelSelection = useCallback(() => {
+    selectionRequest.current?.controller.abort();
+    selectionRequest.current = null;
+    setSelecting(null);
+  }, []);
+
+  useEffect(() => () => selectionRequest.current?.controller.abort(), []);
   useEffect(() => {
-    setSelectingLocation(false);
-    return () => {
-      locationRequest.current?.abort();
-      locationRequest.current = null;
-    };
-  }, [selectionRootId]);
+    if (!active || selectionRequest.current?.scope === "location") cancelSelection();
+  }, [active, cancelSelection, selectionRootId]);
 
   useEffect(() => {
     if (!active || moduleMode !== "train" || !status || initialTrainingRoot.current) return;
@@ -200,6 +216,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     if (!active || !reviewDesk) return;
     const controller = new AbortController();
     let previous: string | undefined;
+    let timer: number | undefined;
     const check = async () => {
       try {
         const { revision } = await galleryApi.loraReviewRevision(controller.signal);
@@ -209,10 +226,10 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
       } catch {
         // Transient polling failures leave the current review visible.
       }
+      if (!controller.signal.aborted) timer = window.setTimeout(check, 3500);
     };
     void check();
-    const timer = window.setInterval(() => void check(), 3500);
-    return () => { controller.abort(); window.clearInterval(timer); };
+    return () => { controller.abort(); window.clearTimeout(timer); };
   }, [active, reviewDesk, refreshReview]);
 
   useEffect(() => {
@@ -227,9 +244,16 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     if (filters.minRating) value.minRating = filters.minRating;
     if (filters.hasMetadata !== undefined) value.hasMetadata = filters.hasMetadata;
     if (filters.needsReverse) value.needsReverse = true;
+    if (filters.online !== undefined) value.online = filters.online;
+    if (sort !== "newest") value.sort = sort;
     if (reviewDesk && reviewFilter) value.review = reviewFilter;
     return value;
-  }, [debouncedSearch, filters, reviewDesk, reviewFilter]);
+  }, [debouncedSearch, filters, reviewDesk, reviewFilter, sort]);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  useEffect(() => {
+    if (selectionRequest.current?.scope !== "location") cancelSelection();
+  }, [cancelSelection, query]);
 
   const backendReady = Boolean(status);
   const [knownTotal, setKnownTotal] = useState(0);
@@ -265,7 +289,8 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     scrollToTop();
     setFocus(null);
     setPendingFocusIndex(null);
-    anchorIndexRef.current = null;
+    anchorRef.current = null;
+    setViewerOpen(false);
   }, [query, scrollToTop]);
 
   // Something always focused once the first item is in; keep the focused
@@ -273,7 +298,9 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   useEffect(() => {
     if (pendingFocusIndex !== null) {
       const item = data.getItem(pendingFocusIndex);
-      if (item) {
+      if (data.total !== null && pendingFocusIndex >= data.total) {
+        setPendingFocusIndex(null);
+      } else if (item) {
         setFocus({ id: item.id, index: pendingFocusIndex });
         setPendingFocusIndex(null);
       }
@@ -285,7 +312,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
       return;
     }
     const index = data.indexOf(focus.id);
-    if (index >= 0 && index !== focus.index) setFocus({ id: focus.id, index });
+    if (index >= 0 && index !== focus.index) {
+      setFocus({ id: focus.id, index });
+    } else if (index < 0 && !data.loading && !data.error && data.total !== null) {
+      const fallbackIndex = Math.min(focus.index, data.total - 1);
+      const fallback = data.getItem(fallbackIndex);
+      if (fallback) setFocus({ id: fallback.id, index: fallbackIndex });
+      else if (data.total === 0) setFocus(null);
+    }
   }, [data, focus, pendingFocusIndex]);
 
   const { asset, setAsset, error: detailError } = useAssetDetail(showReviewEvidence ? null : focusedId, detailToken);
@@ -294,7 +328,12 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     if (mode === "train" && filters.rootId) options.rootId = filters.rootId;
     return options;
   }, [mode, prefs.rules, filters.rootId]);
-  const { prompts, error: previewError } = usePromptPreview(asset, promptOptions);
+  const { prompts, error: previewError } = usePromptPreview(active && detailSection === "prompts" ? asset : null, promptOptions);
+
+  const focusedItem = focus && data.getItem(focus.index);
+  const viewerItem = pendingFocusIndex === null
+    ? (focusedItem?.id === focusedId ? focusedItem : asset)
+    : null;
 
   const draft = asset ? (drafts[asset.id] ?? draftFromAsset(asset)) : null;
   const dirty = Boolean(asset && draft && drafts[asset.id] && Object.keys(draftPatch(asset, draft)).length);
@@ -392,11 +431,31 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     [scrollToIndex]
   );
 
-  // Keyboard: ←/→ switch image, 0–5 rate (saved immediately), A select page.
+  useEffect(() => {
+    if (!active || !asset || dialog || viewerOpen) return;
+    function saveShortcut(event: KeyboardEvent) {
+      if (event.isComposing || event.defaultPrevented || event.repeat || event.altKey || event.shiftKey ||
+        !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "s" ||
+        document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      event.preventDefault();
+      if (dirty && !saving) void save();
+    }
+    window.addEventListener("keydown", saveShortcut);
+    return () => window.removeEventListener("keydown", saveShortcut);
+  }, [active, asset, dialog, viewerOpen, dirty, saving, save]);
+
+  // Keyboard navigation and shortcuts stay disabled while a dialog is open.
   useEffect(() => {
     if (!active || dialog || viewerOpen) return;
     function onKey(event: KeyboardEvent) {
-      if (event.ctrlKey || event.metaKey || event.altKey || isTypingTarget(event.target)) return;
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey ||
+          event.altKey || isTypingTarget(event.target)) return;
+      if (event.key === "/" && searchRef.current) {
+        event.preventDefault();
+        searchRef.current.focus();
+        searchRef.current.select();
+        return;
+      }
       if (event.key === "ArrowRight") {
         event.preventDefault();
         step(1);
@@ -411,28 +470,32 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
         step(-grid.columns);
       } else if (/^[0-5]$/.test(event.key)) {
         event.preventDefault();
-        void setRatingNow(Number(event.key));
+        if (viewerItem?.id === asset?.id) void setRatingNow(Number(event.key));
       } else if (
         event.key === "Enter" &&
-        asset &&
-        !(shouldObscure(asset.contentRating, prefs.revealAll) && !revealed.has(asset.id))
+        viewerItem &&
+        (!(event.target instanceof HTMLElement) || event.target.tagName !== "BUTTON" ||
+          event.target.classList.contains("gal-tile")) &&
+        !(shouldObscure(viewerItem.contentRating, prefs.revealAll) && !revealed.has(viewerItem.id))
       ) {
+        event.preventDefault();
         setViewerOpen(true);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, asset, dialog, grid.columns, prefs.revealAll, revealed, setRatingNow, step, viewerOpen]);
+  }, [active, asset?.id, dialog, grid.columns, prefs.revealAll, revealed, setRatingNow, step, viewerItem, viewerOpen]);
 
   // Tile callbacks stay stable (memoized tiles); they read the latest data via refs.
-  const focusTile = useCallback((id: string, index: number) => {
-    anchorIndexRef.current = index;
+  const focusTile = useCallback((id: string, index: number, preview = false) => {
+    anchorRef.current = { id, index };
     setPendingFocusIndex(null);
     setFocus({ id, index });
+    if (preview) setViewerOpen(true);
   }, []);
 
   const toggleSelect = useCallback((id: string, index: number) => {
-    anchorIndexRef.current = index;
+    anchorRef.current = { id, index };
     setSelected((current) => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
@@ -441,66 +504,70 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     });
   }, []);
 
-  const rangeSelect = useCallback(
-    (index: number) => {
-      const from = anchorIndexRef.current ?? focusRef.current?.index ?? index;
-      const [a, b] = from < index ? [from, index] : [index, from];
-      let missing = 0;
-      const ids: string[] = [];
-      for (let i = a; i <= b; i += 1) {
-        const id = dataRef.current.getItem(i)?.id;
-        if (id) ids.push(id);
-        else missing += 1;
-      }
-      setSelected((current) => new Set([...current, ...ids]));
-      if (missing)
-        showToast(
-          `${missing} images in the range were not loaded yet and were skipped; scroll past them and select again`,
-          { variant: "error" }
-        );
-    },
-    [showToast]
-  );
+  const loadSelection = useCallback(async (scope: SelectionScope, requestQuery: AssetSelectionQuery) => {
+    if (selectionRequest.current) return;
+    const controller = new AbortController();
+    const sourceQuery = queryRef.current;
+    selectionRequest.current = { controller, scope };
+    setSelecting(scope);
+    function isCurrent() {
+      return !controller.signal.aborted &&
+        (scope === "location" ? selectionRootRef.current === requestQuery.rootId : queryRef.current === sourceQuery);
+    }
 
+    try {
+      const { ids, missing } = await galleryApi.assetSelection(requestQuery, controller.signal);
+      if (!isCurrent()) return;
+      if (scope === "range") setSelected((current) => new Set([...current, ...ids]));
+      else setSelected(new Set(ids));
+      if (scope === "location") {
+        if (missing) showToast(`已选中 ${ids.length} 张，跳过 ${missing} 张离线图片。`);
+        else if (!ids.length) showToast("当前图集没有可选图片。");
+      } else if (missing) {
+        showToast(`Selected ${ids.length} online images and skipped ${missing} offline images.`);
+      } else if (!ids.length) {
+        showToast("No matching images to select.");
+      }
+    } catch (error) {
+      if (isCurrent()) showToast(errorText(error), { variant: "error" });
+    } finally {
+      if (selectionRequest.current?.controller === controller) {
+        selectionRequest.current = null;
+        setSelecting(null);
+      }
+    }
+  }, [showToast]);
+
+  const rangeSelect = useCallback((id: string, index: number) => {
+    const target = { id, index };
+    const anchor = anchorRef.current ?? focusRef.current ?? target;
+    const anchorIndex = dataRef.current.indexOf(anchor.id);
+    if (anchorIndex < 0 && anchor.id !== id) {
+      showToast("The gallery order changed. Click the first image and select the range again.", { variant: "error" });
+      return;
+    }
+    const from = { id: anchor.id, index: anchorIndex < 0 ? index : anchorIndex };
+    const [first, last] = from.index <= index ? [from, target] : [target, from];
+    void loadSelection("range", {
+      ...queryRef.current, offset: first.index, length: last.index - first.index + 1,
+      firstId: first.id, lastId: last.id
+    });
+  }, [loadSelection, showToast]);
+
+  const firstVisible = grid.firstVisibleRow * grid.columns;
+  const endVisible = Math.min(total, (grid.lastVisibleRow + 1) * grid.columns);
   const selectVisible = useCallback(() => {
     const ids: string[] = [];
-    const first = grid.firstVisibleRow * grid.columns;
-    const last = Math.min(total, (grid.lastVisibleRow + 1) * grid.columns);
-    for (let i = first; i < last; i += 1) {
+    for (let i = firstVisible; i < endVisible; i += 1) {
       const item = data.getItem(i);
       if (item) ids.push(item.id);
     }
     setSelected((current) => new Set([...current, ...ids]));
-  }, [data, grid.columns, grid.firstVisibleRow, grid.lastVisibleRow, total]);
-
-  async function selectCurrentLocation() {
-    if (!selectionRootId || locationRequest.current) return;
-    const controller = new AbortController();
-    locationRequest.current = controller;
-    setSelectingLocation(true);
-    try {
-      const { ids, missing } = await collectLocationSelection((offset, limit) =>
-        galleryApi.assets({ rootId: selectionRootId, offset, limit }, controller.signal)
-      );
-      if (controller.signal.aborted || selectionRootRef.current !== selectionRootId) return;
-      setSelected(new Set(ids));
-      if (missing) showToast(`已选中 ${ids.length} 张，跳过 ${missing} 张离线图片。`);
-      else if (!ids.length) showToast("当前图集没有可选图片。");
-    } catch (error) {
-      if (!controller.signal.aborted && selectionRootRef.current === selectionRootId) {
-        showToast(errorText(error), { variant: "error" });
-      }
-    } finally {
-      if (locationRequest.current === controller) {
-        locationRequest.current = null;
-        setSelectingLocation(false);
-      }
-    }
-  }
+  }, [data, firstVisible, endVisible]);
 
   const selectedIds = useMemo(() => [...selected], [selected]);
   let selectedInView = 0;
-  for (let i = grid.startIndex; i < grid.endIndex; i += 1) {
+  for (let i = firstVisible; i < endVisible; i += 1) {
     const item = data.getItem(i);
     if (item && selected.has(item.id)) selectedInView += 1;
   }
@@ -615,7 +682,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
     filters.collection !== undefined ||
     filters.minRating ||
     filters.hasMetadata !== undefined ||
-    filters.needsReverse || (reviewDesk && reviewFilter)
+    filters.needsReverse || filters.online !== undefined || (reviewDesk && reviewFilter)
   );
   const emptyState = !status.roots.length ? (
     <div className="ui-empty-state">
@@ -636,13 +703,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
         onClick={() => {
           setSearch("");
           setReviewFilter("");
-          setFilters({
-            rootId: undefined,
-            collection: undefined,
-            minRating: 0,
-            hasMetadata: undefined,
-            needsReverse: false
-          });
+          setFilters(DEFAULT_FILTERS);
         }}
       >
         Clear search and filters
@@ -662,6 +723,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   const obscured = asset
     ? shouldObscure(asset.contentRating, prefs.revealAll) && !revealed.has(asset.id)
     : false;
+  const preview = {
+    rootId: filters.rootId,
+    collapsed: previewCollapsed,
+    onCollapse: () => setPreviewCollapsed((value) => !value),
+    onOpenImage: () => setViewerOpen(true),
+    onReveal: () => { if (focusedId) setRevealed((current) => new Set(current).add(focusedId)); },
+    onCopy: copy
+  };
   const trainingRoot = status.roots.find((root) => root.id === filters.rootId && root.source === "Blender training renders");
   const pageTitle = loraStage === "lora-labels" ? "标签" : loraStage === "lora-train" ? "LoRA 训练"
     : loraStage === "lora" ? "图集" : moduleMode === "train" ? "LoRA 训练图集" : "Gallery";
@@ -674,18 +743,32 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
           {loraWorkspace ? `${loraWorkspace.document.name} · ${loraWorkspace.document.version}` : "NAS 工作区"}
         </button> : null}
         <span className="gal-bar__count">{status.total} images</span>
-        <label className="gal-search">
+        <div className="gal-search">
           <IconSearch size={14} />
           <input
+            ref={searchRef}
             value={search}
+            maxLength={1000}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search files, prompts, tags, models, notes"
+            placeholder="搜索文件、标签或提示词"
             aria-label="Search gallery"
+            aria-keyshortcuts="/"
+            title="Search gallery (/)"
             onKeyDown={(event) => {
-              if (event.key === "Escape") setSearch("");
+              if (event.key === "Escape" && !event.nativeEvent.isComposing) setSearch("");
             }}
           />
-        </label>
+          {search ? <button type="button" className="ui-btn--ghost ui-btn--icon ui-btn--sm"
+            aria-label="Clear search" onClick={() => { setSearch(""); searchRef.current?.focus(); }}>
+            <IconClose size={14} />
+          </button> : null}
+        </div>
+        <select aria-label="Image order" title="Image order" value={sort}
+          onChange={(event) => setSort(event.target.value as AssetSort)}>
+          <option value="newest">Newest first</option>
+          <option value="oldest">Oldest first</option>
+          <option value="rating">Highest rated</option>
+        </select>
         {!moduleMode ? <div className="ui-seg" role="radiogroup" aria-label="Mode">
           <button
             type="button"
@@ -713,7 +796,10 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
             <option value="rerender">{REVIEW_LABELS.rerender}</option>
           </select>
         ) : null}
-        {reviewDesk ? <button type="button" className="ui-btn--sm" onClick={() => setEditingReviewCaption((value) => !value)}>
+        {reviewDesk ? <button type="button" className="ui-btn--sm" onClick={() => {
+          if (!editingReviewCaption) setDetailSection("prompts");
+          setEditingReviewCaption((value) => !value);
+        }}>
           {editingReviewCaption ? "返回审核证据" : "编辑现有标注"}
         </button> : null}
         {!loraStage || reviewDesk ? (
@@ -742,14 +828,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
           </button>
         ) : null}
         {loraStage === "lora-train" ? (
-          <button type="button" className="ui-btn--sm" disabled={!selectionRootId && !selected.size}
+          <button type="button" className="ui-btn--sm" disabled={Boolean(selecting) || (!selectionRootId && !selected.size)}
             onClick={() => setDialog({ kind: "training-preflight" })}>训练前检查</button>
         ) : null}
         {loraStage === "lora-train" ? (
-          <button type="button" className="ui-btn--sm" disabled={!selectionRootId || selectingLocation}
+          <button type="button" className="ui-btn--sm" disabled={!selectionRootId || selecting !== null}
             title={selectionRootId ? "包括当前搜索和筛选未显示的在线图片" : "先在左侧 Locations 选一个图集"}
-            onClick={() => void selectCurrentLocation()}>
-            {selectingLocation ? "正在全选…" : "全选当前图集"}
+            onClick={() => void loadSelection("location", { rootId: selectionRootId, skipOffline: true })}>
+            {selecting === "location" ? "正在全选…" : "全选当前图集"}
           </button>
         ) : null}
         {loraStage === "lora-train" ? (
@@ -773,13 +859,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
         </label>
         <button
           type="button"
-          className={`ui-btn--sm${prefs.revealAll ? " gal-bar__reveal-on" : ""}`}
+          className={`ui-btn--sm gal-bar__reveal${prefs.revealAll ? " gal-bar__reveal-on" : ""}`}
+          aria-label={prefs.revealAll ? "Showing all ratings" : "Blurring sensitive/adult"}
           onClick={() => setPrefs({ ...prefs, revealAll: !prefs.revealAll })}
           title="Toggle blur for sensitive, questionable and explicit images"
           aria-pressed={prefs.revealAll}
         >
           {prefs.revealAll ? <IconEye size={14} /> : <IconEyeOff size={14} />}
-          {prefs.revealAll ? "Showing all ratings" : "Blurring sensitive/adult"}
+          <span>{prefs.revealAll ? "Showing all ratings" : "Blurring sensitive/adult"}</span>
         </button>
       </header>
 
@@ -798,14 +885,18 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
         />
 
         <main className="gal-center">
-          {selected.size ? (
+          {selecting ? (
+            <div className="gal-selbar" role="status">
+              <span>Selecting images…</span>
+              <button type="button" className="ui-btn--ghost ui-btn--sm" onClick={cancelSelection}>Cancel</button>
+            </div>
+          ) : selected.size ? (
             <div className="gal-selbar" role="toolbar" aria-label="Batch actions">
               <strong>{selected.size} selected</strong>
               {offPage > 0 ? <span className="gal-muted">({offPage} off screen)</span> : null}
               <button
                 type="button"
                 className="ui-btn--ghost ui-btn--sm"
-                disabled={selectingLocation}
                 onClick={() => setSelected(new Set())}
               >
                 Clear selection
@@ -833,7 +924,6 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
               {!loraStage || loraStage === "lora-train" ? <button
                 type="button"
                 className="ui-btn--sm primary"
-                disabled={selectingLocation}
                 onClick={() => setDialog({ kind: "export", ids: selectedIds, options: promptOptions })}
               >
                 <IconDownload size={14} /> {loraStage ? "导出训练集…" : "Export…"}
@@ -844,9 +934,16 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
               <span className="gal-muted">{pageError || data.total === null ? null : `${total} images`}</span>
               <span className="gal-bar__spacer" />
               {total ? (
-                <button type="button" className="ui-btn--ghost ui-btn--sm" onClick={selectVisible}>
-                  Select visible
-                </button>
+                <>
+                  <button type="button" className="ui-btn--ghost ui-btn--sm" onClick={selectVisible}>
+                    Select visible
+                  </button>
+                  <button type="button" className="ui-btn--ghost ui-btn--sm"
+                    disabled={search.trim() !== debouncedSearch || Boolean(pageError)}
+                    onClick={() => void loadSelection("results", query)}>
+                    Select all results
+                  </button>
+                </>
               ) : null}
             </div>
           )}
@@ -861,6 +958,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
             </div>
           ) : null}
           <GalleryGrid
+            rootId={filters.rootId}
             containerRef={containerRef}
             grid={grid}
             total={data.total}
@@ -879,7 +977,8 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
 
         {showReviewEvidence && focusedId ? (
           <LoraReviewPanel key={focusedId} id={focusedId} rootId={filters.rootId}
-            revision={detailToken} options={promptOptions} revealAll={prefs.revealAll} onChange={refreshReview} />
+            preview={preview} item={viewerItem} section={reviewSection} onSection={setReviewSection}
+            revision={detailToken} options={promptOptions} revealAll={prefs.revealAll || revealed.has(focusedId)} onChange={refreshReview} />
         ) : asset && draft ? (
           <GalleryDetail
             key={asset.id}
@@ -893,12 +992,14 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
             mode={mode}
             collections={status.collections}
             obscured={obscured}
-            onReveal={() => setRevealed((current) => new Set(current).add(asset.id))}
-            onOpenImage={() => setViewerOpen(true)}
+            preview={preview}
+            section={detailSection}
+            onSection={setDetailSection}
+            format={detailFormat}
+            onFormat={setDetailFormat}
             onDraftChange={updateDraft}
             onSave={() => void save()}
             onRevert={revert}
-            onCopy={copy}
             refreshKey={detailToken}
             onMessage={(message) => showToast(message)}
           />
@@ -936,6 +1037,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
       ) : null}
       {dialog?.kind === "character-dataset" ? (
         <CharacterDatasetDialog
+          key={loraWorkspace?.revision ?? "local"}
           workspace={loraWorkspace}
           onClose={() => setDialog(null)}
           onAdded={(rootId, count) => {
@@ -950,7 +1052,8 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
         <LoraWorkspaceDialog selected={loraWorkspace}
           onUse={(workspace) => {
             setLoraWorkspace(workspace);
-            window.localStorage.setItem("silverbench.loraWorkspace", workspace.folder);
+            try { window.localStorage.setItem("silverbench.loraWorkspace", workspace.folder); }
+            catch { showToast("工作区已打开，本机无法保存最近使用的路径。"); }
             setDialog(null);
           }}
           onImport={(rootId) => {
@@ -1014,12 +1117,26 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
       ) : null}
       {dialog?.kind === "training-preflight" ? (
         <TrainingPreflightDialog ids={selectedIds} rootId={filters.rootId} options={promptOptions}
-          split={trainingSplit} onSplitChange={setTrainingSplit} onClose={() => setDialog(null)} />
+          split={trainingSplit} onSplitChange={setTrainingSplit} onClose={() => setDialog(null)}
+          onSelect={(ids) => {
+            setSelected(new Set(ids));
+            setDialog(null);
+            showToast(`已根据检查结果选中 ${ids.length} 张图片`);
+          }} />
       ) : null}
-      {viewerOpen && asset ? (
+      {active && viewerOpen ? (
         <ImageViewer
-          id={asset.id}
-          filename={asset.filename}
+          rootId={filters.rootId}
+          asset={viewerItem}
+          obscured={Boolean(viewerItem &&
+            shouldObscure(viewerItem.contentRating, prefs.revealAll) && !revealed.has(viewerItem.id))}
+          loadError={pendingFocusIndex !== null && pageError ? errorText(pageError) :
+            !viewerItem && detailError ? errorText(detailError) : ""}
+          index={pendingFocusIndex ?? focus?.index ?? 0}
+          total={total}
+          onReveal={() => {
+            if (viewerItem) setRevealed((current) => new Set(current).add(viewerItem.id));
+          }}
           onClose={() => setViewerOpen(false)}
           onStep={step}
         />

@@ -1,7 +1,9 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import React, { useRef, useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { errMessage } from "../../lib/errors";
 import { isFlaggedFile, isNextTrainingFile, isReviewedFile } from "../image-pool/metadata";
+import { useRevealInExplorer } from "../../components/ExplorerMenu";
 import type { BoxLabelViewProps } from "./boxLabelTypes";
 import { BoxLabelPreviewToolbar } from "./BoxLabelPreviewToolbar";
 import { BoxLabelShortcutDropdown } from "./BoxLabelShortcutDropdown";
@@ -57,6 +59,10 @@ type Props = BoxLabelViewProps & {
 };
 
 export const BoxLabelView = React.memo(function BoxLabelView({ editor, ...props }: Props) {
+  const reveal = useRevealInExplorer();
+  const previewPath = props.previewSourcePath ?? (
+    props.datasetRoot && props.entry ? workspaceAbsolute(props.datasetRoot, props.entry.imagePath) : undefined
+  );
   const {
     classImageCounts,
     classificationClasses = [],
@@ -636,7 +642,7 @@ export const BoxLabelView = React.memo(function BoxLabelView({ editor, ...props 
         <div className="panel-header pool-label-preview-header">
           <div className="pool-label-preview-heading">
             <span className="pool-label-preview-title">Preview</span>
-            <span className="pool-label-preview-source" title={previewSourceName}>
+            <span className="pool-label-preview-source" title={previewSourceName} data-explorer-path={previewPath}>
               {previewSourceName}
             </span>
           </div>
@@ -655,10 +661,22 @@ export const BoxLabelView = React.memo(function BoxLabelView({ editor, ...props 
           {props.previewHeaderActions}
         </div>
         <div className="panel-body viewer preview-viewer">
-          {editor.error ? <div className="error-banner">{editor.error}</div> : null}
+          {editor.error ? (
+            <div className="error-banner" role="alert">
+              {editor.error}
+              <button
+                type="button"
+                onClick={editor.labelsReady ? () => void editor.retrySavingLabels() : editor.reloadLabels}
+              >
+                {editor.labelsReady ? "Retry saving labels" : "Retry loading labels"}
+              </button>
+              {editor.labelsReady ? <button type="button" onClick={() => void editor.discardUnsavedLabels()}>Discard unsaved changes</button> : null}
+            </div>
+          ) : null}
           <div
             className={`canvas-wrap${editor.pointerToolEnabled ? " pool-label-pointer-tool" : ""}${editor.autoFitEnabled ? " pool-label-subject-select" : ""}${editor.blackBoxEnabled ? " pool-label-black-box-tool" : ""}`}
             id="dropZone"
+            data-explorer-path={previewPath}
             ref={editor.stageRef}
             onMouseMove={handleCanvasWrapMouseMove}
             onMouseLeave={handleCanvasWrapMouseLeave}
@@ -670,6 +688,7 @@ export const BoxLabelView = React.memo(function BoxLabelView({ editor, ...props 
               onPointerMove={handleCanvasPointerMove}
               onPointerUp={handleCanvasPointerUp}
               onPointerCancel={handleCanvasPointerUp}
+              onLostPointerCapture={handleCanvasPointerUp}
               onContextMenu={handleCanvasContextMenu}
               onWheel={editor.onWheel}
             />
@@ -682,7 +701,7 @@ export const BoxLabelView = React.memo(function BoxLabelView({ editor, ...props 
             />
           </div>
           <aside className="pool-label-zoom-side" id="poolLabelZoomSide">
-            <div className="pool-label-zoom-view" id="poolLabelZoomView">
+            <div className="pool-label-zoom-view" id="poolLabelZoomView" data-explorer-path={previewPath}>
               <canvas
                 className="pool-label-zoom-canvas"
                 ref={editor.zoomCanvasRef}
@@ -724,7 +743,9 @@ export const BoxLabelView = React.memo(function BoxLabelView({ editor, ...props 
               className="pool-label-canvas-class-menu"
               style={{ left: canvasClassSearchMenu.x, top: canvasClassSearchMenu.y }}
               onPointerDown={(event) => event.stopPropagation()}
-              onContextMenu={(event) => event.preventDefault()}
+              onContextMenu={(event) => {
+                if (!(event.target instanceof HTMLInputElement)) event.preventDefault();
+              }}
             >
               <input
                 ref={canvasClassSearchInputRef}
@@ -746,6 +767,14 @@ export const BoxLabelView = React.memo(function BoxLabelView({ editor, ...props 
                   }
                 }}
               />
+              {previewPath ? (
+                <button type="button" className="pool-label-canvas-class-option" onClick={() => {
+                  setCanvasClassSearchMenu(null);
+                  void reveal(previewPath);
+                }}>
+                  Open in File Explorer
+                </button>
+              ) : null}
               <div className="pool-label-canvas-class-results" role="listbox">
                 {canvasClassSearchResults.length ? (
                   canvasClassSearchResults.map((item) => (

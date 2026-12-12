@@ -13,9 +13,16 @@ vi.mock("../../api", () => ({
 
 describe("autoLabelRunRegistry", () => {
   it("returns an empty set when the registry is missing", async () => {
-    vi.mocked(readTextFile).mockRejectedValueOnce(new Error("missing"));
+    vi.mocked(readTextFile).mockResolvedValueOnce("");
 
     await expect(readAutoLabelRunKeys("D:/Workspace")).resolves.toEqual(new Set());
+    expect(readTextFile).toHaveBeenCalledWith("D:/Workspace", AUTO_LABEL_RUNS_REL_PATH, { allowMissing: true });
+  });
+
+  it("preserves failures while reading the optional registry", async () => {
+    vi.mocked(readTextFile).mockRejectedValueOnce(new Error("Access denied"));
+
+    await expect(readAutoLabelRunKeys("D:/Workspace")).rejects.toThrow("Access denied");
   });
 
   it("normalizes duplicate and empty keys", async () => {
@@ -42,4 +49,3 @@ describe("autoLabelRunRegistry", () => {
     );
   });
 });
-

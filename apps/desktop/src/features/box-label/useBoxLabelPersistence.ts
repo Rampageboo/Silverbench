@@ -8,6 +8,7 @@ import {
 } from "react";
 import * as api from "../../api";
 import { useConfirm } from "../../components/useConfirm";
+import { saveBeforeNavigate } from "./labelNavigation";
 import { errMessage } from "../../lib/errors";
 import { invalidateDatasetImageUrl } from "../dataset-review/datasetAssets";
 import { loadEntryLabels, type BoxLabelEntry } from "./boxLabelCore";
@@ -101,7 +102,7 @@ export function useBoxLabelPersistence({
   currentEntryKeyRef.current = entry?.basename || "";
 
   const save = useCallback(async () => {
-    if (!entry) return;
+    if (!entry) return true;
     const target = entry;
     const targetKey = target.basename;
     const snapshot = boxesRef.current.map((box) => ({ ...box }));
@@ -119,9 +120,11 @@ export function useBoxLabelPersistence({
       const queued = persistQueueRef.current.catch(() => {}).then(run);
       persistQueueRef.current = queued;
       await queued;
+      return true;
     } catch (err) {
       setError(errMessage(err));
       setStatus("Save failed.");
+      return false;
     }
   }, [boxesRef, entry, persistEntryLabels, setBoxes, setError, setStatus]);
 
@@ -322,17 +325,13 @@ export function useBoxLabelPersistence({
       const nextIndex = currentIndex + delta;
       if (nextIndex < 0 || nextIndex >= entries.length) {
         if (onNavigateBoundary) {
-          save()
-            .catch(() => {})
-            .finally(() => onNavigateBoundary(delta < 0 ? -1 : 1));
+          void saveBeforeNavigate(save, () => onNavigateBoundary(delta < 0 ? -1 : 1));
           return;
         }
         setStatus(delta < 0 ? "Already at first image." : "Already at last image.");
         return;
       }
-      save()
-        .catch(() => {})
-        .finally(() => onNavigate(nextIndex));
+      void saveBeforeNavigate(save, () => onNavigate(nextIndex));
     },
     [currentIndex, entries.length, onNavigate, onNavigateBoundary, save, setStatus]
   );

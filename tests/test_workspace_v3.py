@@ -12,7 +12,7 @@ from backend.app_settings import read_settings, remember_workspace, write_settin
 from backend.dataset_export import export_dataset
 from backend.image_pool import mark_image_pool_seen, scan_image_pool
 from backend.image_pool_backup import ensure_image_backup, ensure_label_backup, restore_image_backup
-from backend.image_pool_cleanup import clear_image_pool_duplicates, delete_pool_image_completely
+from backend.image_pool_cleanup import clear_image_pool_duplicates, delete_pool_image_completely, find_image_pool_duplicates
 from backend.image_status import JUNK_CLASS, read_status_rows, status_payload, upsert_status_rows
 from backend.path_access import PathAccess
 from backend.service import BackendService
@@ -99,13 +99,14 @@ class StatusTests(WorkspaceTestCase):
 class ExportTests(WorkspaceTestCase):
     def test_export_detect_and_classify(self) -> None:
         self.add_image("a.png", label="1 0.5 0.5 0.2 0.2\n")
-        self.add_image("b.png")
+        self.add_image("b.png", label="")
+        self.layout.image_label_file("b.png").write_text("", encoding="utf-8")
         self.add_image("c.png")
         upsert_status_rows(
             self.layout,
             [
                 {"filename": "a.png", "detect_enabled": True, "clf_class": "day"},
-                {"filename": "b.png", "detect_enabled": True, "clf_class": "night", "split": "val"},
+                {"filename": "b.png", "detect_enabled": True, "clf_class": "night", "split": "val", "reviewed": True},
                 {"filename": "c.png", "clf_class": JUNK_CLASS},
             ],
         )
@@ -211,7 +212,7 @@ class BackupAndDeleteTests(WorkspaceTestCase):
         self.add_image("a.png", data=b"same")
         self.add_image("zz.png", data=b"same")
         upsert_status_rows(self.layout, [{"filename": "zz.png", "clf_class": "day"}])
-        result = clear_image_pool_duplicates(self.layout)
+        result = clear_image_pool_duplicates(self.layout, find_image_pool_duplicates(self.layout)["planId"])
         self.assertEqual(result["plan"][0]["keeper"], "zz.png")
         self.assertFalse((self.layout.media / "a.png").exists())
 

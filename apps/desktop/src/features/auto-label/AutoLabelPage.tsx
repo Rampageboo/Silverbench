@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkspace } from "../../app/useWorkspace";
 import { FolderPickerRow } from "../../components/workbench/FolderPickerRow";
 import { JobStatusPanel } from "../../components/workbench/JobStatusPanel";
@@ -33,22 +33,24 @@ export function AutoLabelPage({ onReady }: Props) {
   const { showToast } = useToast();
   const runWithConfirm = useRunWithConfirm();
   const [task, setTask] = useState<AutoLabelTask>("detect");
-  const [inputRoot, setInputRoot] = useState("");
+  const [detectInput, setDetectInput] = useState("");
+  const [classifyInput, setClassifyInput] = useState("");
   const [detectOutputRoot, setDetectOutputRoot] = useState("");
   const [classifyOutputRoot, setClassifyOutputRoot] = useState("");
   const [detectModelPath, setDetectModelPath] = useState("");
   const [classifyModelPath, setClassifyModelPath] = useState("");
-  const [imageSize, setImageSize] = useState(640);
-  const [confidence, setConfidence] = useState(0.25);
-  const [highConfidence, setHighConfidence] = useState(0.8);
-  const [mediumConfidence, setMediumConfidence] = useState(0.4);
-  const [proposalMode, setProposalMode] = useState(true);
+  const [detectImageSize, setDetectImageSize] = useState(640);
+  const [classifyImageSize, setClassifyImageSize] = useState(224);
+  const [confidence, setConfidence] = useState(0.4);
   const [device, setDevice] = useState("0");
   const [confidencePrefix, setConfidencePrefix] = useState(true);
   const [job, setJob] = useState<PtJob | null>(null);
   const [status, setStatus] = useState("No model selected");
   const [log, setLog] = useState("");
   const [pending, setPending] = useState(false);
+  const [workspaceStatus, setWorkspaceStatus] = useState("");
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
 
   const showError = useCallback(
     (err: unknown) => showToast(errMessage(err), { variant: "error" }),
@@ -57,29 +59,38 @@ export function AutoLabelPage({ onReady }: Props) {
 
   useEffect(() => {
     let cancelled = false;
+    setDetectInput("");
+    setClassifyInput("");
+    setDetectOutputRoot("");
+    setClassifyOutputRoot("");
+    setWorkspaceStatus("");
     async function load() {
       if (!workspaceRoot.trim()) {
-        onReady?.();
+        onReadyRef.current?.();
         return;
       }
       try {
         const info = await loadAutoLabelWorkspace(workspaceRoot);
         if (cancelled) return;
-        if (!inputRoot) setInputRoot(info.root || workspaceRoot);
-        if (!detectOutputRoot) setDetectOutputRoot(outputDefault(info.root || workspaceRoot, "detect"));
-        if (!classifyOutputRoot) setClassifyOutputRoot(outputDefault(info.root || workspaceRoot, "classify"));
-        setStatus(`Workspace: ${info.name || info.root}`);
+        if (!info.ok) throw new Error(info.error || "Cannot read workspace info.");
+        const root = (info.root || workspaceRoot).replace(/[\\/]$/, "");
+        const media = `${root}/${info.mediaDir || "media"}`;
+        setDetectInput((current) => current || media);
+        setClassifyInput((current) => current || media);
+        setDetectOutputRoot((current) => current || outputDefault(root, "detect"));
+        setClassifyOutputRoot((current) => current || outputDefault(root, "classify"));
+        setWorkspaceStatus(`Workspace: ${info.name || root}`);
       } catch (err) {
         if (!cancelled) showError(err);
       } finally {
-        if (!cancelled) onReady?.();
+        if (!cancelled) onReadyRef.current?.();
       }
     }
     void load();
     return () => {
       cancelled = true;
     };
-  }, [workspaceRoot, inputRoot, detectOutputRoot, classifyOutputRoot, onReady, showError]);
+  }, [workspaceRoot, showError]);
 
   const updateJobState = useCallback((next: PtJob) => {
     setJob(next);
@@ -104,18 +115,12 @@ export function AutoLabelPage({ onReady }: Props) {
   });
 
   const running = job?.status === "running";
-  const canRunDetect = useMemo(
-    () => Boolean(inputRoot && detectOutputRoot && detectModelPath && imageSize > 0),
-    [detectModelPath, detectOutputRoot, imageSize, inputRoot]
-  );
-  const canRunClassify = useMemo(
-    () => Boolean(inputRoot && classifyOutputRoot && classifyModelPath && imageSize > 0),
-    [classifyModelPath, classifyOutputRoot, imageSize, inputRoot]
-  );
+  const canRunDetect = Boolean(detectInput && detectOutputRoot && detectModelPath && detectImageSize > 0);
+  const canRunClassify = Boolean(classifyInput && classifyOutputRoot && classifyModelPath && classifyImageSize > 0);
 
-  async function chooseInput() {
-    const path = await chooseAutoLabelDirectory("Choose auto-label input folder");
-    if (path) setInputRoot(path);
+  async function chooseInput(nextTask: AutoLabelTask) {
+    const path = await chooseAutoLabelDirectory(`Choose ${nextTask} input folder`);
+    if (path) (nextTask === "detect" ? setDetectInput : setClassifyInput)(path);
   }
 
   async function chooseDetectOutput() {
@@ -146,30 +151,26 @@ export function AutoLabelPage({ onReady }: Props) {
       showToast("Choose input, output, and model first.", { variant: "error" });
       return;
     }
-    const nextImageSize = nextTask === "classify" ? 224 : 640;
+    const inputRoot = nextTask === "detect" ? detectInput : classifyInput;
+    const imageSize = nextTask === "detect" ? detectImageSize : classifyImageSize;
     await runWithConfirm(
       {
         title: "Run auto label",
-        message: `Run ${nextTask} auto label?\n\nInput: ${inputRoot}\nOutput: ${outputRoot}\nModel: ${modelPath}`,
+        message: `Run ${nextTask} auto label?\n\nInput: ${inputRoot}\nOutput: ${outputRoot}\nModel: ${modelPath}\nImage size: ${imageSize}\nDevice: ${device.trim() || "0"}${nextTask === "detect" ? `\nMinimum confidence: ${confidence}` : ""}`,
         confirmLabel: "Run"
       },
       async () => {
         setTask(nextTask);
-        setImageSize(nextImageSize);
         setPending(true);
         try {
-          // In proposal mode, run with mediumConfidence as the floor so all
-          // medium/high predictions are captured. Post-processing applies the
-          // high/medium split and writes accepted boxes + sidecar proposals.
-          const runConfidence = proposalMode && nextTask === "detect" ? mediumConfidence : confidence;
           const next = await startAutoLabelJob(
             nextTask,
             inputRoot,
             outputRoot,
             modelPath,
-            nextImageSize,
-            runConfidence,
-            device,
+            imageSize,
+            confidence,
+            device.trim() || "0",
             confidencePrefix
           );
           setJob(next);
@@ -206,7 +207,7 @@ export function AutoLabelPage({ onReady }: Props) {
       <section className="panel">
         <div className="panel-header">
           <span>Detect / Auto Label New Data</span>
-          <span className="status">{task === "detect" ? status : "Switch task below"}</span>
+          <span className="status">{task === "detect" && log ? status : workspaceStatus}</span>
         </div>
         <div className="panel-body train-prep-stack">
           <div className="row">
@@ -230,11 +231,11 @@ export function AutoLabelPage({ onReady }: Props) {
             />
             <FolderPickerRow
               label="Source"
-              value={inputRoot}
-              placeholder="detect_dataset folder"
+              value={detectInput}
+              placeholder="Image folder"
               browseLabel="Source Dataset"
               disabled={pending || running}
-              onBrowse={() => chooseInput().catch(showError)}
+              onBrowse={() => chooseInput("detect").catch(showError)}
             />
             <FolderPickerRow
               label="Output"
@@ -246,8 +247,9 @@ export function AutoLabelPage({ onReady }: Props) {
             />
             <NumberField
               label="Image size"
-              value={imageSize}
-              onChange={(value) => setImageSize(Math.max(1, value || 1))}
+              value={detectImageSize}
+              min={1}
+              onChange={(value) => setDetectImageSize(Math.max(1, Math.round(value || 1)))}
               disabled={pending || running}
             />
             <NumberField
@@ -269,39 +271,6 @@ export function AutoLabelPage({ onReady }: Props) {
               />
             </label>
           </div>
-          <div className="row">
-            <label className="inline-check">
-              <input
-                type="checkbox"
-                checked={proposalMode}
-                onChange={(event) => setProposalMode(event.target.checked)}
-                disabled={pending || running}
-              />
-              Generate proposals for review
-            </label>
-          </div>
-          {proposalMode && (
-            <div className="train-grid">
-              <NumberField
-                label="High conf (auto box)"
-                value={highConfidence}
-                step={0.01}
-                min={0}
-                max={1}
-                onChange={(value) => setHighConfidence(Math.max(0, Math.min(1, value || 0)))}
-                disabled={pending || running}
-              />
-              <NumberField
-                label="Medium conf (proposal)"
-                value={mediumConfidence}
-                step={0.01}
-                min={0}
-                max={1}
-                onChange={(value) => setMediumConfidence(Math.max(0, Math.min(1, value || 0)))}
-                disabled={pending || running}
-              />
-            </div>
-          )}
           <div className="row">
             <button
               className="primary"
@@ -329,7 +298,7 @@ export function AutoLabelPage({ onReady }: Props) {
       <section className="panel">
         <div className="panel-header">
           <span>Classify New Data</span>
-          <span className="status">{task === "classify" ? status : "Switch task below"}</span>
+          <span className="status">{task === "classify" && log ? status : workspaceStatus}</span>
         </div>
         <div className="panel-body train-prep-stack">
           <div className="train-grid">
@@ -343,11 +312,11 @@ export function AutoLabelPage({ onReady }: Props) {
             />
             <FolderPickerRow
               label="Source"
-              value={inputRoot}
-              placeholder="clf_dataset folder"
+              value={classifyInput}
+              placeholder="Image folder"
               browseLabel="Source Dataset"
               disabled={pending || running}
-              onBrowse={() => chooseInput().catch(showError)}
+              onBrowse={() => chooseInput("classify").catch(showError)}
             />
             <FolderPickerRow
               label="Output"
@@ -359,8 +328,9 @@ export function AutoLabelPage({ onReady }: Props) {
             />
             <NumberField
               label="Image size"
-              value={imageSize}
-              onChange={(value) => setImageSize(Math.max(1, value || 1))}
+              value={classifyImageSize}
+              min={1}
+              onChange={(value) => setClassifyImageSize(Math.max(1, Math.round(value || 1)))}
               disabled={pending || running}
             />
             <label>

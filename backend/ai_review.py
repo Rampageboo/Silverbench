@@ -22,7 +22,7 @@ from . import ai_providers
 from .atomic_write import write_text_atomic
 from .classes_store import detect_classes, read_classes
 from .image_safety import ensure_safe_image_size
-from .workspace_layout import IMAGE_EXTENSIONS, open_workspace
+from .workspace_layout import IMAGE_EXTENSIONS, open_workspace, workspace_root_path
 
 
 class ReviewError(ValueError):
@@ -33,6 +33,12 @@ DEFAULT_SETTINGS = {
     "cloud_enabled": False, "request_limit_usd": 0.05, "batch_limit_usd": 1.0,
     "monthly_limit_usd": 5.0, "prices": {},
 }
+_WORKSPACE = "json_extract(record, '$.workspace_root')"
+_FILENAME = "json_extract(record, '$.filename')"
+_ASSET = "json_extract(record, '$.asset_id')"
+_BOX_ROWS = "status = 'completed' AND json_extract(record, '$.task') = 'box_review' AND provider != 'openai_decisions'"
+_CAPTION_ROWS = "status = 'completed' AND json_extract(record, '$.task') = 'gallery_caption'"
+
 PROVIDERS = {"local", "openai", "claude", "openai_decisions"}
 CAPTION_SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -187,7 +193,39 @@ class AiReviewService:
         db.execute("""CREATE TABLE IF NOT EXISTS requests (
             id TEXT PRIMARY KEY, month TEXT, batch TEXT, provider TEXT, model TEXT,
             reserved REAL, charged REAL, status TEXT, record TEXT)""")
+        # Index existing records in place as well as new ones. No history is
+        # copied, deleted or silently dropped during first open.
+        db.execute(f"CREATE INDEX IF NOT EXISTS ai_box_history ON requests ({_WORKSPACE}, {_FILENAME}) WHERE {_BOX_ROWS}")
+        db.execute(f"CREATE INDEX IF NOT EXISTS ai_caption_history ON requests ({_ASSET}) WHERE {_CAPTION_ROWS}")
         return db
+
+    def box_history(self, workspace_root: str, filename: str, *, limit: int, before: int | None) -> dict:
+        return self._history(
+            f"{_BOX_ROWS} AND {_WORKSPACE} = ? AND {_FILENAME} = ?",
+            (str(workspace_root_path(workspace_root)), filename),
+            limit=limit,
+            before=before,
+        )
+
+    def caption_history(self, asset_id: str, *, limit: int, before: int | None) -> dict:
+        return self._history(f"{_CAPTION_ROWS} AND {_ASSET} = ?", (asset_id,), limit=limit, before=before)
+
+    def _history(self, resource_filter: str, keys: tuple[str, ...], *, limit: int, before: int | None) -> dict:
+        # The SQL predicate is internal; resource keys and pagination are bound parameters.
+        limit = max(1, min(50, limit))
+        cursor_filter = " AND rowid < ?" if before is not None else ""
+        params = (*keys, before, limit + 1) if before is not None else (*keys, limit + 1)
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT rowid AS seq, * FROM requests WHERE {resource_filter}{cursor_filter} ORDER BY rowid DESC LIMIT ?",
+                params,
+            ).fetchall()
+        requests = []
+        for row in rows[:limit]:
+            item = dict(row)
+            item.pop("seq")
+            requests.append({**item, "record": json.loads(item["record"])})
+        return {"requests": requests, "next_before": rows[limit - 1]["seq"] if len(rows) > limit else None}
 
     def ledger(self, limit: int = 50) -> list[dict]:
         with self._db() as db:

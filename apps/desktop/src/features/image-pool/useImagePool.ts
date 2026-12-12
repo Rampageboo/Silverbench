@@ -28,19 +28,19 @@ import type {
   MetadataRow
 } from "./types";
 
-function naturalCompare(a: string, b: string) {
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-}
+const filenameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 function filterItems(
   files: api.ImagePoolItem[],
   metadata: Map<string, MetadataRow>,
   filter: ImagePoolFilter,
-  hideJunk: HideJunkMode
+  hideJunk: HideJunkMode,
+  query: string
 ): FilteredItem[] {
-  const sorted = [...files].sort((a, b) => naturalCompare(a.filename, b.filename));
-  return sorted
+  const needle = query.trim().toLowerCase();
+  return files
     .filter((item) => {
+      if (needle && !item.filename.toLowerCase().includes(needle)) return false;
       const row = metadata.get(item.filename);
       if (!passesHideJunk(row, hideJunk)) return false;
       if (filter === "junk-detect") return isJunkFile(row, "detect");
@@ -89,8 +89,9 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
   const [filter, setFilter] = useState<ImagePoolFilter>("all");
   const [junkScope, setJunkScope] = useState<JunkScope>("detect");
   const [hideJunk, setHideJunk] = useState<HideJunkMode>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [anchorIndex, setAnchorIndex] = useState<number | null>(null);
+  const [query, setQuery] = useState("");
+  const [requestedSelection, setSelected] = useState<Set<string>>(new Set());
+  const [anchorFilename, setAnchorFilename] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [importing, setImporting] = useState<api.MediaImportMode | null>(null);
@@ -125,9 +126,18 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
     setScan(value);
   }, []);
 
+  const sortedFiles = useMemo(
+    () => [...(scan?.files || [])].sort((a, b) => filenameCollator.compare(a.filename, b.filename)),
+    [scan]
+  );
   const items = useMemo(
-    () => filterItems(scan?.files || [], metadata, filter, hideJunk),
-    [scan, metadata, filter, hideJunk]
+    () => filterItems(sortedFiles, metadata, filter, hideJunk, query),
+    [sortedFiles, metadata, filter, hideJunk, query]
+  );
+  const visibleIndexes = useMemo(() => new Map(items.map((item, index) => [item.filename, index])), [items]);
+  const selected = useMemo(
+    () => new Set([...requestedSelection].filter((filename) => visibleIndexes.has(filename))),
+    [requestedSelection, visibleIndexes]
   );
 
   const counts = useMemo(() => junkCounts(scan?.files || [], metadata), [scan, metadata]);
@@ -217,6 +227,9 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
     readyNotified.current = false;
     usageScanScheduled.current = false;
     setDuplicateScan(null);
+    setSelected(new Set());
+    setAnchorFilename(null);
+    setQuery("");
     if (!root) {
       applyScan(null);
       notifyReady();
@@ -282,24 +295,24 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
     [root, filter, junkScope, hideJunk]
   );
 
-  const selectSingle = useCallback((index: number, filename: string) => {
-    setAnchorIndex(index);
+  const selectSingle = useCallback((filename: string) => {
+    setAnchorFilename(filename);
     setSelected(new Set([filename]));
   }, []);
 
-  const toggleSelect = useCallback((index: number, filename: string) => {
-    setAnchorIndex(index);
+  const toggleSelect = useCallback((filename: string) => {
+    setAnchorFilename(filename);
     setSelected((current) => {
-      const next = new Set(current);
+      const next = new Set([...current].filter((name) => visibleIndexes.has(name)));
       if (next.has(filename)) next.delete(filename);
       else next.add(filename);
       return next;
     });
-  }, []);
+  }, [visibleIndexes]);
 
   const rangeSelect = useCallback(
     (index: number) => {
-      const anchor = anchorIndex ?? index;
+      const anchor = anchorFilename === null ? index : (visibleIndexes.get(anchorFilename) ?? index);
       const start = Math.min(anchor, index);
       const end = Math.max(anchor, index);
       const next = new Set<string>();
@@ -309,7 +322,7 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
       }
       setSelected(next);
     },
-    [anchorIndex, items]
+    [anchorFilename, items, visibleIndexes]
   );
 
   const selectAllVisible = useCallback(() => {
@@ -318,20 +331,26 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
 
   const clearSelection = useCallback(() => {
     setSelected(new Set());
-    setAnchorIndex(null);
+    setAnchorFilename(null);
   }, []);
 
   const changeFilter = useCallback(
     (next: ImagePoolFilter) => {
       setFilter(next);
-      setSelected(new Set());
-      setAnchorIndex(null);
+      clearSelection();
       setRestoreScrollTop(0);
       setRestoreImagePath("");
       persistUiSession({ filter: next, scrollTop: 0, viewportImagePath: "" });
     },
-    [persistUiSession]
+    [clearSelection, persistUiSession]
   );
+
+  const changeQuery = useCallback((value: string) => {
+    setQuery(value);
+    clearSelection();
+    setRestoreScrollTop(0);
+    setRestoreImagePath("");
+  }, [clearSelection]);
 
   const changeJunkScope = useCallback(
     (next: JunkScope) => {
@@ -343,13 +362,14 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
 
   const toggleHideJunk = useCallback(
     (mode: "detect" | "clf" | "both") => {
+      clearSelection();
       setHideJunk((current) => {
         const next = current === mode ? null : mode;
         persistUiSession({ hideJunk: next });
         return next;
       });
     },
-    [persistUiSession]
+    [clearSelection, persistUiSession]
   );
 
   const deleteFilenames = useCallback(
@@ -562,13 +582,18 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
     }
     const dupCount = scanResult?.duplicateFiles || 0;
     if (!dupCount) {
-      showToast("No duplicates found.", { variant: "info" });
+      showToast(scanResult?.groups?.length ? "Duplicate annotations conflict. Review the groups manually; nothing was removed." : "No duplicates found.", { variant: "info" });
       return;
     }
     if (
       !(await confirm({
         title: "Clear duplicates",
-        message: `Delete ${dupCount} duplicate images?\n\nEach group keeps one image (preferring one in metadata); the rest are permanently deleted with their labels.`,
+        message: `Remove ${dupCount} duplicate images from the confirmed preview?\n\n${scanResult?.groups
+          ?.filter((group) => !group.conflict)
+          .map((group) => `Keep: ${group.keeper}; remove: ${(group.remove || []).join(", ")}`)
+          .join(
+            "\n"
+          )}\n\nConflicting annotations are skipped. Removed files are retained in the workspace recovery folder.`,
         confirmLabel: "Clear",
         danger: true
       }))
@@ -577,7 +602,8 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
     }
     setDuplicatePending(true);
     try {
-      const result = await api.clearImagePoolDuplicates(root);
+      if (!scanResult?.planId) throw new Error("Duplicate preview has no plan token. Scan again.");
+      const result = await api.clearImagePoolDuplicates(root, scanResult.planId);
       await runScan({ force: true, silent: true });
       invalidateBoxLabelCache(root);
       dispatchWorkspaceMediaChanged(root);
@@ -656,6 +682,7 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
     items,
     metadata,
     filter,
+    query,
     junkScope,
     hideJunk,
     selected,
@@ -673,6 +700,7 @@ export function useImagePool({ workspaceRoot, onReady, onScanUpdate }: UseImageP
     clearRestoreViewport,
     queueSessionSave,
     changeFilter,
+    changeQuery,
     changeJunkScope,
     toggleHideJunk,
     runScan,

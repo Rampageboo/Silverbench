@@ -6,6 +6,9 @@ type ImagePoolToolbarProps = {
   status: string;
   error: string;
   filter: ImagePoolFilter;
+  query: string;
+  visibleCount: number;
+  onQueryChange: (value: string) => void;
   junkScope: JunkScope;
   hideJunk: "detect" | "clf" | "both" | null;
   pending: boolean;
@@ -36,6 +39,9 @@ export function ImagePoolToolbar({
   status,
   error,
   filter,
+  query,
+  visibleCount,
+  onQueryChange,
   junkScope,
   hideJunk,
   pending,
@@ -89,8 +95,8 @@ export function ImagePoolToolbar({
         <button type="button" disabled={busy} onClick={onMarkSeen}>
           Mark All Seen
         </button>
-        <button type="button" disabled={busy} onClick={onSelectAll}>
-          Select Visible
+        <button type="button" disabled={busy || !visibleCount} onClick={onSelectAll}>
+          Select Visible{visibleCount > 0 ? ` (${visibleCount})` : ""}
         </button>
         <button type="button" disabled={busy || !selectedCount} onClick={onClearSelection}>
           Clear Selection
@@ -162,6 +168,13 @@ export function ImagePoolToolbar({
         </button>
       </div>
       <div className="image-pool-filters">
+        <input
+          type="search"
+          aria-label="Search image filenames"
+          placeholder="Search filenames"
+          value={query}
+          onChange={(event) => onQueryChange(event.target.value)}
+        />
         {(
           [
             ["all", "All"],

@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspace } from "../../app/useWorkspace";
 import { useToast } from "../../components/useToast";
 import { errMessage } from "../../lib/errors";
-import { isFlaggedFile, isNextTrainingFile, isReviewedFile } from "../image-pool/metadata";
+import { isDetectJunk, isFlaggedFile, isNextTrainingFile, isReviewedFile } from "../image-pool/metadata";
 import { LabelReviewActions, LabelWorkbenchInspector } from "../label/LabelWorkbenchInspector";
 import type {
   LabelReviewStatus,
@@ -17,6 +17,7 @@ import {
   classificationOptionsForNewAnnotations
 } from "../workspace/workspaceClassTaxonomy";
 import { BoxLabelView } from "./BoxLabelView";
+import { beforeLabelNavigation, unreviewedNavigation } from "./labelNavigation";
 import type { BoxLabelCanvasOverlay, BoxLabelViewProps } from "./boxLabelTypes";
 import type { BoxLabelModel } from "./useBoxLabel";
 import { useBoxLabelEditor } from "./useBoxLabelEditor";
@@ -26,6 +27,7 @@ export type BoxLabelPageModel = BoxLabelModel;
 
 type BoxLabelSurfaceProps = {
   pool: BoxLabelPageModel;
+  active: boolean;
   onImageNavigate?: (index: number) => void;
   onNavigateBoundary?: (delta: -1 | 1) => void;
   classPanelSummaries?: BoxLabelViewProps["classPanelSummaries"];
@@ -36,6 +38,7 @@ type BoxLabelSurfaceProps = {
 /** The image label surface inside the Label workbench. */
 export function BoxLabelSurface({
   pool,
+  active,
   onImageNavigate,
   onNavigateBoundary,
   classPanelSummaries,
@@ -216,6 +219,7 @@ export function BoxLabelSurface({
   return (
     <ImageLabelEditor
       pool={pool}
+      active={active}
       viewProps={viewProps}
       reviewStatus={currentReviewStatus}
       nextTraining={currentNextTraining}
@@ -226,6 +230,7 @@ export function BoxLabelSurface({
 
 type ImageLabelEditorProps = {
   pool: BoxLabelPageModel;
+  active: boolean;
   viewProps: BoxLabelViewProps;
   reviewStatus: LabelReviewStatus;
   nextTraining: boolean;
@@ -236,11 +241,54 @@ type ImageLabelEditorProps = {
  * The editor for the current image. It owns the editor state, so the review actions
  * and the inspector render straight from it.
  */
-function ImageLabelEditor({ pool, viewProps, reviewStatus, nextTraining, showError }: ImageLabelEditorProps) {
+function ImageLabelEditor({ pool, active, viewProps, reviewStatus, nextTraining, showError }: ImageLabelEditorProps) {
   // State (not a ref) so the view re-renders once the inspector's slot element mounts.
   const [classificationSlot, setClassificationSlot] = useState<HTMLElement | null>(null);
   const editor = useBoxLabelEditor(viewProps);
   const { workspaceRoot, classificationClasses = [], currentClassificationKey = null } = viewProps;
+  const activeName = viewProps.entry?.basename;
+  const progress = useMemo(
+    () => unreviewedNavigation(viewProps.entries, activeName, (name) => isReviewedFile(pool.metadata.get(name))),
+    [activeName, pool.metadata, viewProps.entries]
+  );
+  const [reviewNavigationBusy, setReviewNavigationBusy] = useState(false);
+  const inReviewNavigation = useRef(false);
+  const latestReview = useRef({ active, activeName, viewProps, metadata: pool.metadata });
+  latestReview.current = { active, activeName, viewProps, metadata: pool.metadata };
+  const goToUnreviewed = useCallback(async (target: string | undefined) => {
+    if (!target || inReviewNavigation.current) return;
+    const origin = latestReview.current;
+    inReviewNavigation.current = true;
+    setReviewNavigationBusy(true);
+    try {
+      if (!(await beforeLabelNavigation())) return;
+      const latest = latestReview.current;
+      if (!latest.active || origin.activeName !== latest.activeName ||
+          origin.viewProps.workspaceRoot !== latest.viewProps.workspaceRoot) return;
+      if (isReviewedFile(latest.metadata.get(target))) return;
+      const index = latest.viewProps.entries.findIndex(({ basename }) => basename === target);
+      if (index >= 0) latest.viewProps.onNavigate(index);
+    } finally {
+      inReviewNavigation.current = false;
+      setReviewNavigationBusy(false);
+    }
+  }, []);
+  useEffect(() => {
+    if (!active) return;
+    function onReviewKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+      const target = event.target;
+      if (target instanceof HTMLElement &&
+          (target.isContentEditable || target.closest('input, select, textarea, [role="textbox"]'))) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const targetName = event.key === "[" ? progress.previous : event.key === "]" ? progress.next : undefined;
+      if (!targetName) return;
+      event.preventDefault();
+      void goToUnreviewed(targetName);
+    }
+    window.addEventListener("keydown", onReviewKey);
+    return () => window.removeEventListener("keydown", onReviewKey);
+  }, [active, goToUnreviewed, progress.next, progress.previous]);
   const {
     classes: detectClassDefs,
     currentClass,
@@ -251,8 +299,25 @@ function ImageLabelEditor({ pool, viewProps, reviewStatus, nextTraining, showErr
     deleteDuplicateFlow,
     setError
   } = editor;
-  const { classImageCounts, junkButtonLabel, markJunk, statusText, toggleNextTraining, toggleReviewed } =
+  const { classImageCounts, junkButtonLabel, markJunk, statusText, toggleNextTraining, toggleReviewed, reloadMetadata } =
     pool;
+  const { confirmNoObjects } = editor;
+  const [confirmingEmpty, setConfirmingEmpty] = useState(false);
+  const confirmEmptyAllowed = Boolean(
+    workspaceRoot.trim() && viewProps.entry && editor.labelsReady &&
+    !editor.boxes.length && !editor.proposals.length &&
+    !isDetectJunk(pool.metadata.get(viewProps.entry.basename))
+  );
+  const markEmpty = useCallback(async () => {
+    setConfirmingEmpty(true);
+    try {
+      if (await confirmNoObjects()) await reloadMetadata();
+    } catch (error) {
+      showError(error);
+    } finally {
+      setConfirmingEmpty(false);
+    }
+  }, [confirmNoObjects, reloadMetadata, showError]);
 
   const actionGroups = useMemo<LabelWorkbenchActionGroup[]>(() => {
     const reportError = (err: unknown) => setError(errMessage(err));
@@ -266,6 +331,14 @@ function ImageLabelEditor({ pool, viewProps, reviewStatus, nextTraining, showErr
             label: reviewStatus === "approved" ? "Unmark Reviewed" : "Mark Reviewed",
             variant: "primary",
             run: () => void toggleReviewed().catch(showError)
+          },
+          {
+            id: "review.markEmpty",
+            label: "Confirm No Objects",
+            disabled: !confirmEmptyAllowed,
+            unavailableReason: confirmEmptyAllowed ? undefined : "Open a non-junk image and resolve all boxes or proposals.",
+            busy: confirmingEmpty,
+            run: () => void markEmpty()
           },
           {
             id: "review.markJunk",
@@ -313,9 +386,12 @@ function ImageLabelEditor({ pool, viewProps, reviewStatus, nextTraining, showErr
       }
     ];
   }, [
+    confirmEmptyAllowed,
+    confirmingEmpty,
     deleteDuplicateFlow,
     duplicateFlow,
     junkButtonLabel,
+    markEmpty,
     markJunk,
     nextTraining,
     pauseDuplicateFlow,
@@ -377,7 +453,26 @@ function ImageLabelEditor({ pool, viewProps, reviewStatus, nextTraining, showErr
             {...viewProps}
             editor={editor}
             classificationSlot={classificationSlot}
-            previewHeaderActions={<LabelReviewActions mode="image" actionGroups={actionGroups} />}
+            previewHeaderActions={
+              <div className="label-review-header-tools">
+                <LabelReviewActions mode="image" actionGroups={actionGroups} />
+                <div className="lwb-review-actions label-review-navigation" role="group" aria-label="Unreviewed image navigation">
+                  <span className="label-review-progress" role="status">
+                    {progress.reviewed} / {progress.total} reviewed in this view
+                  </span>
+                  <button type="button" className="ui-btn--sm" disabled={!progress.previous || reviewNavigationBusy}
+                    aria-keyshortcuts="[" title="Previous unreviewed ([)"
+                    onClick={() => void goToUnreviewed(progress.previous)}>
+                    Previous unreviewed
+                  </button>
+                  <button type="button" className="ui-btn--sm" disabled={!progress.next || reviewNavigationBusy}
+                    aria-keyshortcuts="]" title="Next unreviewed (])"
+                    onClick={() => void goToUnreviewed(progress.next)}>
+                    Next unreviewed
+                  </button>
+                </div>
+              </div>
+            }
           />
         </main>
       </div>

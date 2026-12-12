@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { PtDetectPrediction } from "../../api";
-import { backendBaseUrl } from "../../lib/backendConfig";
+import { imagePoolPreviewUrl, type PtDetectPrediction } from "../../api";
 import { AiControls, type AiOptions } from "./AiControls";
 import { aiRequest, boxPrediction, type AiRecord, type AiResult } from "./aiApi";
+import { ReviewHistoryPicker } from "./ReviewHistoryPicker";
+import { useReviewHistory } from "./reviewHistory";
 
 type Props = {
   workspaceRoot: string;
@@ -12,7 +13,9 @@ type Props = {
 };
 
 export function YoloAiReview({ workspaceRoot, filename, onAccept }: Props) {
-  const [review, setReview] = useState<AiRecord | null>(null);
+  const history = useReviewHistory({ workspaceRoot, filename });
+  const review = history.selected;
+  const rememberReview = history.remember;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false);
@@ -20,25 +23,6 @@ export function YoloAiReview({ workspaceRoot, filename, onAccept }: Props) {
   useEffect(() => {
     if (expanded && dialogRef.current && !dialogRef.current.open) dialogRef.current.showModal();
   }, [expanded]);
-  useEffect(() => {
-    const controller = new AbortController();
-    aiRequest<{ requests: AiRecord[] }>("/ledger?limit=200", undefined, controller.signal)
-      .then(({ requests }) => {
-        setReview(
-          requests.find(
-            (row) =>
-              row.status === "completed" &&
-              row.record.workspace_root === workspaceRoot &&
-              row.record.filename === filename &&
-              row.record.task === "box_review"
-          ) ?? null
-        );
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted) setError(String(error));
-      });
-    return () => controller.abort();
-  }, [workspaceRoot, filename]);
   async function run(options: AiOptions) {
     setBusy(true);
     setError("");
@@ -50,7 +34,7 @@ export function YoloAiReview({ workspaceRoot, filename, onAccept }: Props) {
         batch_id: "desktop-yolo"
       });
       if (!result.id || result.reason) throw new Error(result.reason || "No review result.");
-      setReview(await aiRequest<AiRecord>(`/requests/${result.id}`));
+      rememberReview(await aiRequest<AiRecord>(`/requests/${result.id}`));
     } catch (error) {
       setError(String(error));
     } finally {
@@ -67,7 +51,7 @@ export function YoloAiReview({ workspaceRoot, filename, onAccept }: Props) {
       if (decision === "accepted") {
         await aiRequest(`/requests/${review.id}/verify`, {});
         await onAccept(boxPrediction(object));
-        setReview({
+        rememberReview({
           ...review,
           record: {
             ...review.record,
@@ -80,7 +64,7 @@ export function YoloAiReview({ workspaceRoot, filename, onAccept }: Props) {
           }
         });
       }
-      setReview(await aiRequest<AiRecord>(`/requests/${review.id}/decision`, { index, decision }));
+      rememberReview(await aiRequest<AiRecord>(`/requests/${review.id}/decision`, { index, decision }));
     } catch (error) {
       setError(String(error));
     } finally {
@@ -89,7 +73,6 @@ export function YoloAiReview({ workspaceRoot, filename, onAccept }: Props) {
   }
   const result = review?.record.result;
   const [width, height] = review?.record.original_size ?? [1, 1];
-  const params = new URLSearchParams({ workspaceRoot, filename });
   const content = (
     <section className="ai-review ai-review-layout" aria-label="AI box review">
       <div>
@@ -98,7 +81,8 @@ export function YoloAiReview({ workspaceRoot, filename, onAccept }: Props) {
           Approximate proposals only. Accept to append a label, then refine it on the canvas. Image review
           status stays unchanged.
         </p>
-        <AiControls busy={busy} onRun={run} />
+        <ReviewHistoryPicker history={history} busy={busy} />
+        <AiControls busy={busy || !history.ready} onRun={run} />
         {error ? (
           <p className="ui-error" role="alert">
             {error}
@@ -118,7 +102,7 @@ export function YoloAiReview({ workspaceRoot, filename, onAccept }: Props) {
               aria-label="AI candidate boxes on original image"
             >
               <image
-                href={`${backendBaseUrl()}/api/images/preview?${params}`}
+                href={imagePoolPreviewUrl(workspaceRoot, filename)}
                 width={width}
                 height={height}
               />

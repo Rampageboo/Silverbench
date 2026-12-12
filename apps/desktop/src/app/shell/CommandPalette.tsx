@@ -9,6 +9,7 @@ export type PaletteCommand = {
   keywords?: string;
   icon?: ReactNode;
   disabled?: boolean;
+  searchOnly?: boolean;
   run: () => void;
 };
 
@@ -21,12 +22,18 @@ type Props = {
 /** Every query word must appear in label, hint, section or keywords. */
 export function filterPaletteCommands(commands: PaletteCommand[], query: string) {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return commands;
-  return commands.filter((command) => {
+  if (!words.length) return commands.filter((command) => !command.searchOnly);
+  const matches = commands.filter((command) => {
     const haystack =
       `${command.label} ${command.hint ?? ""} ${command.section} ${command.keywords ?? ""}`.toLowerCase();
     return words.every((word) => haystack.includes(word));
   });
+  const phrase = words.join(" ");
+  const rank = ({ label }: PaletteCommand) => {
+    const title = label.toLowerCase();
+    return title === phrase ? 0 : title.startsWith(phrase) ? 1 : title.includes(phrase) ? 2 : 3;
+  };
+  return matches.sort((a, b) => rank(a) - rank(b));
 }
 
 export function CommandPalette({ open, commands, onClose }: Props) {
@@ -42,14 +49,21 @@ export function CommandPalette({ open, commands, onClose }: Props) {
 
   useEffect(() => {
     if (!open) return;
+    const previous = document.activeElement;
     setQuery("");
     setCursor(0);
     const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (previous instanceof HTMLElement && previous.isConnected && !document.querySelector("dialog[open]")) {
+        previous.focus({ preventScroll: true });
+      }
+    };
   }, [open]);
 
   useEffect(() => {
     setCursor(0);
+    if (listRef.current) listRef.current.scrollTop = 0;
   }, [query]);
 
   useEffect(() => {
@@ -77,21 +91,24 @@ export function CommandPalette({ open, commands, onClose }: Props) {
         aria-label="Command palette"
         onPointerDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
+          event.stopPropagation();
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Tab") {
+            event.preventDefault();
+            inputRef.current?.focus();
+          } else if (event.key === "Escape" || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")) {
             event.preventDefault();
             onClose();
           } else if (event.key === "ArrowDown") {
             event.preventDefault();
-            setCursor((value) => Math.min(results.length - 1, value + 1));
+            setCursor((value) => results.length ? (value + 1) % results.length : 0);
           } else if (event.key === "ArrowUp") {
             event.preventDefault();
-            setCursor((value) => Math.max(0, value - 1));
+            setCursor((value) => results.length ? (value + results.length - 1) % results.length : 0);
           } else if (event.key === "Enter") {
             event.preventDefault();
             runAt(cursor);
           }
-          // Keep tool shortcuts (A/D, digits…) from firing underneath.
-          event.stopPropagation();
         }}
       >
         <div className="shell-palette__input">
@@ -99,14 +116,17 @@ export function CommandPalette({ open, commands, onClose }: Props) {
           <input
             ref={inputRef}
             value={query}
-            placeholder="Go to a tool or run an action…"
+            placeholder="搜索所有模块、工具和设置…"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="palette-results"
             onChange={(event) => setQuery(event.target.value)}
             aria-label="Search commands"
             aria-activedescendant={results[cursor] ? `palette-${results[cursor].id}` : undefined}
           />
           <kbd className="ui-kbd">Esc</kbd>
         </div>
-        <div ref={listRef} className="shell-palette__list" role="listbox">
+        <div ref={listRef} id="palette-results" className="shell-palette__list" role="listbox">
           {results.length ? (
             results.map((command, index) => {
               const header = command.section !== lastSection ? command.section : null;
@@ -117,6 +137,7 @@ export function CommandPalette({ open, commands, onClose }: Props) {
                   <button
                     id={`palette-${command.id}`}
                     type="button"
+                    tabIndex={-1}
                     role="option"
                     aria-selected={index === cursor}
                     data-index={index}
@@ -135,7 +156,7 @@ export function CommandPalette({ open, commands, onClose }: Props) {
               );
             })
           ) : (
-            <div className="shell-palette__empty">No matches for “{query}”.</div>
+            <div className="shell-palette__empty" role="status">未找到与“{query}”匹配的工具或设置</div>
           )}
         </div>
       </div>

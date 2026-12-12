@@ -232,7 +232,7 @@ def use_lora_workspace(payload: dict = Body(...)) -> dict:
 def prepare_lora_workspace_training(payload: dict = Body(...)) -> dict:
     from backend.gallery_lora_workspace import prepare_training
 
-    return _call(prepare_training, payload.get("folder"), payload.get("format"))
+    return _call(prepare_training, payload.get("folder"), payload.get("format"), payload.get("revision"))
 
 
 @router.post("/character-datasets/archive")
@@ -260,10 +260,23 @@ def scan(payload: dict = Body(default={})) -> dict:
 @router.get("/assets")
 def assets(q: str = "", rootId: str | None = None, collection: str | None = None,
            minRating: int = Query(default=0, ge=0, le=5), hasMetadata: bool | None = None, needsReverse: bool = False,
-           review: str | None = None, offset: int = Query(default=0, ge=0), limit: int = Query(default=60, ge=1, le=200)) -> dict:
+           review: str | None = None, online: bool | None = None, sort: str = "newest",
+           offset: int = Query(default=0, ge=0), limit: int = Query(default=60, ge=1, le=200)) -> dict:
     return _call(get_library().list_assets, q=q, root_id=rootId, collection=collection,
                  min_rating=minRating, has_metadata=hasMetadata, needs_reverse=needsReverse,
-                 review=review, offset=offset, limit=limit)
+                 review=review, online=online, sort=sort, offset=offset, limit=limit)
+
+
+@router.get("/asset-selection")
+def asset_selection(q: str = "", rootId: str | None = None, collection: str | None = None,
+                    minRating: int = Query(default=0, ge=0, le=5), hasMetadata: bool | None = None,
+                    needsReverse: bool = False, review: str | None = None, online: bool | None = None,
+                    sort: str = "newest", offset: int = Query(default=0, ge=0), length: int | None = None,
+                    firstId: str | None = None, lastId: str | None = None, skipOffline: bool = False) -> dict:
+    return _call(get_library().asset_selection, q=q, root_id=rootId, collection=collection,
+                 min_rating=minRating, has_metadata=hasMetadata, needs_reverse=needsReverse,
+                 review=review, online=online, sort=sort, offset=offset, length=length,
+                 first_id=firstId, last_id=lastId, skip_offline=skipOffline)
 
 
 @router.get("/lora-review/revision")
@@ -410,11 +423,15 @@ def process(payload: dict = Body(...)) -> dict:
 
 @router.post("/export")
 def export(payload: dict = Body(...)) -> dict:
+    from backend_api.explorer import remember_export
     if payload.get("workspaceFolder"):
         from backend.gallery_lora_workspace import export_workspace
 
-        return _call(export_workspace, get_library(), payload)
-    return _call(get_library().export, payload)
+        result = _call(export_workspace, get_library(), payload)
+    else:
+        result = _call(get_library().export, payload)
+    remember_export(result["destination"])
+    return result
 
 
 @router.post("/training-preflight")

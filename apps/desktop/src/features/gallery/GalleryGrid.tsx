@@ -14,14 +14,15 @@ type Props = {
   total: number | null;
   getItem: (index: number) => GalleryAssetSummary | undefined;
   focusedId: string | null;
+  rootId?: string;
   selected: Set<string>;
   revealAll: boolean;
   revealed: Set<string>;
   loading: boolean;
   empty: ReactNode;
-  onFocus: (id: string, index: number) => void;
+  onFocus: (id: string, index: number, preview: boolean) => void;
   onToggleSelect: (id: string, index: number) => void;
-  onRangeSelect: (index: number) => void;
+  onRangeSelect: (id: string, index: number) => void;
 };
 
 function Thumb({ id, obscured }: { id: string; obscured: boolean }) {
@@ -40,18 +41,20 @@ function Thumb({ id, obscured }: { id: string; obscured: boolean }) {
 }
 
 type TileProps = {
+  rootId?: string;
   asset: GalleryAssetSummary;
   index: number;
   focused: boolean;
   isSelected: boolean;
   obscured: boolean;
-  onFocus: (id: string, index: number) => void;
+  onFocus: (id: string, index: number, preview: boolean) => void;
   onToggleSelect: (id: string, index: number) => void;
-  onRangeSelect: (index: number) => void;
+  onRangeSelect: (id: string, index: number) => void;
 };
 
 // Memoized so a window shift only renders the tiles that enter it.
 const Tile = memo(function Tile({
+  rootId,
   asset,
   index,
   focused,
@@ -62,18 +65,22 @@ const Tile = memo(function Tile({
   onRangeSelect
 }: TileProps) {
   function onClick(event: MouseEvent) {
-    if (event.shiftKey) onRangeSelect(index);
+    if (event.shiftKey) onRangeSelect(asset.id, index);
     else if (event.ctrlKey || event.metaKey) onToggleSelect(asset.id, index);
-    else onFocus(asset.id, index);
+    else onFocus(asset.id, index, event.detail === 2 && !obscured && !asset.missing);
   }
   return (
     <button
       type="button"
       role="option"
-      aria-selected={focused}
+      aria-selected={isSelected}
       aria-posinset={index + 1}
       className={`gal-tile${focused ? " is-focused" : ""}${isSelected ? " is-selected" : ""}${asset.missing ? " is-missing" : ""}`}
       title={asset.filename}
+      aria-label={asset.filename}
+      data-explorer-gallery={asset.id}
+      data-explorer-gallery-root={rootId}
+      data-explorer-path={asset.path}
       onClick={onClick}
     >
       <span className="gal-tile__media">
@@ -92,7 +99,7 @@ const Tile = memo(function Tile({
         aria-label={isSelected ? "Deselect" : "Select"}
         onClick={(event) => {
           event.stopPropagation();
-          if (event.shiftKey) onRangeSelect(index);
+          if (event.shiftKey) onRangeSelect(asset.id, index);
           else onToggleSelect(asset.id, index);
         }}
       >
@@ -125,6 +132,7 @@ const Tile = memo(function Tile({
  * The scroll container is always mounted: the grid hook measures it.
  */
 export function GalleryGrid({
+  rootId,
   containerRef,
   grid,
   total,
@@ -150,6 +158,7 @@ export function GalleryGrid({
     }
     slots.push(
       <Tile
+        rootId={rootId}
         key={asset.id}
         asset={asset}
         index={index}

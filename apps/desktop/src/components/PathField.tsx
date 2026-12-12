@@ -44,7 +44,7 @@ export function PathField({
   }
 
   return (
-    <div className="ui-field">
+    <div className="ui-field" data-explorer-path={value.trim() || undefined}>
       <span className="ui-field__label">{label}</span>
       <div className="ui-input-row">
         <input

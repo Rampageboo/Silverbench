@@ -3,6 +3,7 @@ import { useWorkspace } from "../../app/useWorkspace";
 import { useVideoAnnotationSession } from "../video/useVideoAnnotationSession";
 import { BoxLabelSurface } from "../box-label/BoxLabelPage";
 import { useBoxLabel } from "../box-label/useBoxLabel";
+import { beforeLabelNavigation } from "../box-label/labelNavigation";
 import { WorkbenchDock } from "./WorkbenchDock";
 import { IconSidebar } from "../../ui/icons";
 import "./labelWorkbench.css";
@@ -214,10 +215,17 @@ export function LabelPage({ active = true, onReady }: Props) {
   const previousVideoCountRef = useRef(0);
   const pendingVideoEntryDirectionRef = useRef<-1 | 1 | null>(null);
   const mode: LabelWorkbenchMode = selection.kind === "video" ? "video" : "image";
+  const finishImageFocus = useCallback((index?: number) => {
+    if (index !== undefined) {
+      setSelection({ kind: "image", index });
+      setMediaRevealToken((token) => token + 1);
+    }
+    clearPoolLabelFocus();
+  }, [clearPoolLabelFocus]);
   const imagePool = useBoxLabel({
     workspaceRoot,
     focusFilename: poolLabelFocusFilename,
-    onFocusConsumed: clearPoolLabelFocus,
+    onFocusConsumed: finishImageFocus,
     onReady
   });
   const videoSession = useVideoAnnotationSession({
@@ -265,7 +273,8 @@ export function LabelPage({ active = true, onReady }: Props) {
   }, []);
 
   const handleSelectionChange = useCallback(
-    (nextSelection: LabelMediaSelection) => {
+    async (nextSelection: LabelMediaSelection) => {
+      if (!(await beforeLabelNavigation())) return;
       if (nextSelection.kind === "image") {
         const index = Math.max(0, Math.min(nextSelection.index, imagePool.entries.length - 1));
         setSelection({ kind: "image", index });
@@ -287,7 +296,8 @@ export function LabelPage({ active = true, onReady }: Props) {
   );
 
   const selectMediaAtPosition = useCallback(
-    (position: number, videoEntryDirection: -1 | 1 | null = null) => {
+    async (position: number, videoEntryDirection: -1 | 1 | null = null) => {
+      if (!(await beforeLabelNavigation())) return;
       const item = mediaOrder[position];
       if (!item) return;
       if (item.kind === "image") {
@@ -428,6 +438,7 @@ export function LabelPage({ active = true, onReady }: Props) {
           </button>
         ) : (
           <LabelMediaGrid
+            workspaceRoot={workspaceRoot}
             pool={imagePool}
             videoSession={videoSession}
             selection={selection}
@@ -454,6 +465,7 @@ export function LabelPage({ active = true, onReady }: Props) {
           ) : (
             <BoxLabelSurface
               pool={imagePool}
+              active={active}
               onImageNavigate={(index) => {
                 revealActiveMediaTile();
                 handleSelectionChange({ kind: "image", index });

@@ -208,6 +208,8 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [modelError, setModelError] = useState("");
   const [comfyCheck, setComfyCheck] = useState<ComfyUiCheck | null>(null);
   const comfyPath = useDebouncedValue(fields?.comfyuiPath ?? "", 300);
   const [serverCheck, setServerCheck] = useState<ComfyServerCheck | null>(null);
@@ -245,17 +247,27 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
     if (!page || fields) return;
     const controller = new AbortController();
     setError("");
-    Promise.all([galleryApi.settings(controller.signal), galleryApi.capabilities(controller.signal)])
-      .then(([nextSettings, nextCapabilities]) => {
-        if (controller.signal.aborted) return;
-        setFields(fieldsFrom(nextSettings));
-        setCapabilities(nextCapabilities);
+    galleryApi.settings(controller.signal)
+      .then((nextSettings) => {
+        if (!controller.signal.aborted) setFields(fieldsFrom(nextSettings));
       })
       .catch((err) => {
-        if (!(err instanceof DOMException && err.name === "AbortError")) setError(errorText(err));
+        if (!controller.signal.aborted) setError(errorText(err));
       });
     return () => controller.abort();
-  }, [fields, page]);
+  }, [fields, page, retry]);
+
+  useEffect(() => {
+    if (page !== "models" || capabilities) return;
+    const controller = new AbortController();
+    setModelError("");
+    galleryApi.capabilities(controller.signal).then((result) => {
+      if (!controller.signal.aborted) setCapabilities(result);
+    }).catch((err) => {
+      if (!controller.signal.aborted) setModelError(errorText(err));
+    });
+    return () => controller.abort();
+  }, [page, capabilities, retry]);
 
   async function save() {
     if (!fields) return;
@@ -295,7 +307,8 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
       else delete next.wdProfile;
       const result = await galleryApi.saveSettings(next);
       setFields(fieldsFrom(result));
-      setCapabilities(await galleryApi.capabilities());
+      setCapabilities(null);
+      setRetry((value) => value + 1);
       setSaved(true);
     } catch (err) {
       setError(errorText(err));
@@ -333,7 +346,7 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
       </div>
       {error ? (
         <div className="ui-error" role="alert">
-          {error}
+          {error} {!fields ? <button type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button> : null}
         </div>
       ) : null}
       {!fields ? (
@@ -341,7 +354,7 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
           <p className="settings-muted">Loading…</p>
         )
       ) : (
-        <>
+        <fieldset disabled={saving} className="settings-editable-fields">
           {page === "models" ? (
             <>
               <section className="settings-group">
@@ -564,8 +577,12 @@ export function GallerySettingsSection({ page }: { page: GallerySettingsPage | n
               </div>
             </div>
           ) : null}
-        </>
+        </fieldset>
       )}
+      {page === "models" && modelError ? <div className="ui-error" role="alert">
+        Model status unavailable · {modelError}{" "}
+        <button type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button>
+      </div> : null}
       {page === "models" && capabilities ? (
         <details className="settings-disclosure">
           <summary>Model status</summary>

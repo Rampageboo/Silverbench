@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { assignVisualState, thumbMediaClasses } from "../image-pool/metadata";
 import type { JunkScope, MetadataRow } from "../image-pool/types";
@@ -179,6 +180,7 @@ export function DatasetReviewGallery({
               return (
                 <div
                   key={pair.imagePath}
+                  data-explorer-path={workspaceAbsolute(datasetRoot, pair.imagePath)}
                   className={`thumb${active ? " active" : ""}${shiftSelected ? " shift-selected" : ""}${reviewed ? " reviewed" : ""}${flagged ? " flagged" : ""}`}
                   onClick={(event) =>
                     onSelect(index, {

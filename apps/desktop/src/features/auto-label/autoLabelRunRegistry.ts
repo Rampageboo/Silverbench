@@ -20,12 +20,8 @@ function parseAutoLabelRunRegistry(text: string): AutoLabelRunRegistry {
 }
 
 export async function readAutoLabelRunKeys(workspaceRoot: string): Promise<Set<string>> {
-  try {
-    const text = await readTextFile(workspaceRoot, AUTO_LABEL_RUNS_REL_PATH);
-    return new Set(parseAutoLabelRunRegistry(text).keys);
-  } catch {
-    return new Set();
-  }
+  const text = await readTextFile(workspaceRoot, AUTO_LABEL_RUNS_REL_PATH, { allowMissing: true });
+  return new Set(text.trim() ? parseAutoLabelRunRegistry(text).keys : []);
 }
 
 export async function writeAutoLabelRunKeys(workspaceRoot: string, keys: ReadonlySet<string>): Promise<void> {
@@ -35,4 +31,3 @@ export async function writeAutoLabelRunKeys(workspaceRoot: string, keys: Readonl
   };
   await writeTextFile(workspaceRoot, AUTO_LABEL_RUNS_REL_PATH, `${JSON.stringify(payload, null, 2)}\n`);
 }
-

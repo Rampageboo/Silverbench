@@ -111,22 +111,34 @@ export type TrainingStatus = {
   error: string;
 };
 
+export type TrainingPhase = "idle" | "running" | "done" | "error" | "stopped";
+
+export function trainingPhase(status: Pick<TrainingStatus, "running" | "stopped" | "exitCode">): TrainingPhase {
+  if (status.running) return "running";
+  if (status.stopped) return "stopped";
+  if (status.exitCode == null) return "idle";
+  return status.exitCode === 0 ? "done" : "error";
+}
+
 export async function startTraining(command: string): Promise<{ ok: boolean; reason?: string; message?: string }> {
   const res = await fetch(`${backendBaseUrl()}/api/train/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ command }),
   });
+  if (!res.ok) throw new Error(`Training could not start (HTTP ${res.status}).`);
   return res.json() as Promise<{ ok: boolean; reason?: string; message?: string }>;
 }
 
 export async function stopTraining(): Promise<{ ok: boolean; message?: string }> {
   const res = await fetch(`${backendBaseUrl()}/api/train/stop`, { method: "POST" });
+  if (!res.ok) throw new Error(`Training could not stop (HTTP ${res.status}).`);
   return res.json() as Promise<{ ok: boolean; message?: string }>;
 }
 
 export async function getTrainingStatus(): Promise<TrainingStatus> {
-  const res = await fetch(`${backendBaseUrl()}/api/train/status`);
+  const res = await fetch(`${backendBaseUrl()}/api/train/status`, { signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error(`Training status is unavailable (HTTP ${res.status}).`);
   return res.json() as Promise<TrainingStatus>;
 }
 

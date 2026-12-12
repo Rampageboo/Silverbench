@@ -85,17 +85,12 @@
     background: var(--c-hover);
   }
 
-  .app-confirm-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 11000;
-    display: grid;
-    place-items: center;
-    padding: 20px;
-  }
-
   .app-confirm-dialog {
-    width: min(520px, 100%);
+    width: min(520px, calc(100% - 40px));
+    max-height: calc(100% - 40px);
+    box-sizing: border-box;
+    color: var(--c-text);
+    overflow: auto;
   }
 
   .app-confirm-dialog__title {

@@ -17,6 +17,7 @@ export type GalleryFilters = {
   hasMetadata: boolean | undefined;
   /** Images without generation metadata that no model has tagged yet. */
   needsReverse: boolean;
+  online?: boolean;
 };
 
 type Props = {
@@ -162,6 +163,8 @@ export function GalleryNav({
               className="gal-nav__item"
               onClick={() => set({ rootId: root.id })}
               title={root.path}
+              data-explorer-gallery-root={root.id}
+              data-explorer-path={root.path}
             >
               <IconFolder size={14} />
               <span className="gal-nav__text">
@@ -227,11 +230,11 @@ export function GalleryNav({
       <section className="gal-nav__section">
         <header className="gal-nav__head">
           <span className="ui-eyebrow">Filters</span>
-          {filters.minRating || filters.hasMetadata !== undefined || filters.needsReverse ? (
+          {filters.minRating || filters.hasMetadata !== undefined || filters.needsReverse || filters.online !== undefined ? (
             <button
               type="button"
               className="ui-btn--ghost ui-btn--sm"
-              onClick={() => set({ minRating: 0, hasMetadata: undefined, needsReverse: false })}
+              onClick={() => set({ minRating: 0, hasMetadata: undefined, needsReverse: false, online: undefined })}
             >
               Clear
             </button>
@@ -282,6 +285,21 @@ export function GalleryNav({
             >
               To reverse
             </button>
+          </div>
+        </div>
+        <div className="gal-nav__field">
+          <span>Availability</span>
+          <div className="ui-seg" role="group" aria-label="Image availability">
+            {([[undefined, "All"], [true, "Online"], [false, "Offline"]] as const).map(([value, label]) => (
+              <button
+                key={label}
+                type="button"
+                aria-pressed={filters.online === value}
+                onClick={() => set({ online: value })}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         </div>
       </section>

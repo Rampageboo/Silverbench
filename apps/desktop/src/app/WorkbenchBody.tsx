@@ -1,7 +1,8 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FeatureErrorBoundary } from "../components/FeatureErrorBoundary";
+import { ExplorerMenu } from "../components/ExplorerMenu";
 import { KeepAlivePanel, KeepAliveProvider } from "../components/KeepAlivePanel";
-import { SettingsModal } from "../components/SettingsModal";
+import { SETTINGS_PAGES, SettingsModal, type SettingsPage } from "../components/SettingsModal";
 import { ImagePoolBadgeProvider } from "../features/image-pool/ImagePoolBadgeProvider";
 import { useImagePoolBadge } from "../features/image-pool/useImagePoolBadge";
 import { MultimodalControlDock } from "../input/MultimodalControlDock";
@@ -9,7 +10,10 @@ import { MultimodalControlProvider } from "../input/MultimodalControlProvider";
 import { ALL_TOOLS, type LoraTab } from "../types/tools";
 import { IconFolder, IconFolderPlus, IconHistory, IconSettings, IconSidebar } from "../ui/icons";
 import { readAppTheme, writeAppTheme } from "./appTheme";
-import { MODULES, moduleAllowsTab, type NavItem, type NavTarget, type WorkbenchModuleId } from "./navigation";
+import {
+  destinationFor, LAST_TOOL_KEY, MODULES, moduleAllowsTab, TOOL_DESTINATIONS,
+  type NavItem, type NavTarget, type WorkbenchModuleId
+} from "./navigation";
 import { sameWorkspacePath, workspaceDisplayName } from "../workspace/layout";
 import { CommandPalette, type PaletteCommand } from "./shell/CommandPalette";
 import { MigrationReviewBar } from "./shell/PendingFolderDialog";
@@ -19,6 +23,7 @@ import { WorkspaceLauncherProvider, useWorkspaceLauncher } from "./shell/Workspa
 import { WORKBENCH_TOOL_DEFINITIONS, type WorkbenchToolDefinition } from "./toolRegistry";
 import { useWorkspace } from "./useWorkspace";
 import "./shell/shell.css";
+import "../ui/inspector.css";
 import "./app.css";
 
 type WorkbenchBodyProps = { onNativeTabReady?: () => void; backendConnected: boolean };
@@ -38,13 +43,16 @@ function toolRequiresWorkspace(tab: string) {
 }
 
 export function WorkbenchBody(props: WorkbenchBodyProps) {
-  const { workspaceRoot } = useWorkspace();
+  const { workspaceRoot, activeTab } = useWorkspace();
   const [moduleId, setModuleId] = useState<WorkbenchModuleId | null>(null);
+  const module = MODULES.find((entry) => entry.id === moduleId);
+  const requestedTool = !workspaceRoot && module?.workspace && moduleAllowsTab(module, activeTab)
+    && toolRequiresWorkspace(activeTab) ? activeTab : null;
   return (
     <MultimodalControlProvider>
       <ImagePoolBadgeProvider workspaceRoot={moduleId === "yolo" ? workspaceRoot : ""}>
         <WorkspaceLauncherProvider
-          landingTab={moduleId === "mocap" ? "mocap" : "label"}
+          landingTab={requestedTool ?? (moduleId === "mocap" ? "mocap" : "label")}
           allowWorkspaceDialogs={moduleId === "yolo" || moduleId === "mocap"}
         >
           <WorkbenchShell {...props} moduleId={moduleId} onSelectModule={setModuleId} />
@@ -141,7 +149,7 @@ function WorkbenchShell({
   const { workspaceRoot, activeTab, setActiveTab, imageWorkspaceTab, setImageWorkspaceTab } = useWorkspace();
   const launcher = useWorkspaceLauncher();
   const { imagePoolNewCount } = useImagePoolBadge();
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsPage, setSettingsPage] = useState<SettingsPage | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(readSidebarCollapsed);
@@ -150,6 +158,17 @@ function WorkbenchShell({
   const shownTab = module && (moduleAllowsTab(module, activeTab) ? activeTab : module.landing.tab);
   const loraStage = shownTab === "lora" || shownTab === "lora-labels" || shownTab === "lora-train" ? shownTab : undefined;
   const lastTargets = useRef<Partial<Record<WorkbenchModuleId, NavTarget>>>({});
+
+  useEffect(() => {
+    if (!moduleId || !shownTab) return;
+    const current = destinationFor(moduleId, shownTab, imageWorkspaceTab);
+    if (!current || (!hasWorkspace && toolRequiresWorkspace(shownTab))) return;
+    try {
+      window.localStorage.setItem(LAST_TOOL_KEY, current.id);
+    } catch {
+      // Navigation still works with local storage disabled.
+    }
+  }, [moduleId, shownTab, imageWorkspaceTab, hasWorkspace]);
 
   const toggleCollapsed = useCallback(() => {
     setCollapsed((value) => {
@@ -171,6 +190,8 @@ function WorkbenchShell({
         !event.shiftKey &&
         event.key.toLowerCase() === "k"
       ) {
+        if (event.defaultPrevented || event.isComposing || event.repeat ||
+            document.querySelector('dialog[open], [aria-modal="true"]:not(.shell-palette)')) return;
         event.preventDefault();
         setPaletteOpen((value) => !value);
       }
@@ -194,11 +215,14 @@ function WorkbenchShell({
   );
 
   const selectModule = useCallback(
-    async (id: WorkbenchModuleId) => {
-      if (module?.id === id) return;
+    async (id: WorkbenchModuleId, destination?: NavTarget) => {
+      if (module?.id === id) {
+        if (destination) await navigate(destination);
+        return;
+      }
       const next = MODULES.find((entry) => entry.id === id);
       if (!next) return;
-      const target = lastTargets.current[id] ?? next.landing;
+      const target = destination ?? lastTargets.current[id] ?? next.landing;
       if (!(await navigate(target))) return;
       if (module && shownTab) {
         lastTargets.current[module.id] = {
@@ -220,9 +244,9 @@ function WorkbenchShell({
         id: `go-${item.id}`,
         section,
         label: item.label,
-        keywords: groupLabel ? `${item.keywords} ${groupLabel}` : item.keywords,
+        keywords: `${module?.label} ${item.keywords} ${groupLabel ?? ""}`,
         icon: <Icon />,
-        disabled: !isItemEnabled(item),
+        hint: isItemEnabled(item) ? undefined : "需打开工作区",
         run: () => void navigate(item.target)
       };
     };
@@ -236,12 +260,33 @@ function WorkbenchShell({
         id: `module-${entry.id}`,
         section: "切换模块",
         label: entry.label,
-        keywords: entry.description,
+        keywords: `${entry.id} ${entry.description} ${entry.id === "gallery" || entry.id === "models" ? entry.groups[0].items[0].keywords : ""}`,
         icon: <entry.icon />,
         run: () => void selectModule(entry.id)
       });
     }
 
+    for (const { id, module: owner, item } of TOOL_DESTINATIONS) {
+      if (owner.id === moduleId || item.target.tab === "gallery" || item.target.tab === "models") continue;
+      // Video capture belongs to both modules. Keep its current context when possible.
+      if (item.id === "video-capture" && (module?.workspace || owner.id === "mocap")) continue;
+      list.push({
+        id: `open-${id}`,
+        section: owner.label,
+        label: item.label,
+        hint: isItemEnabled(item) ? owner.label : `${owner.label} · 需打开工作区`,
+        keywords: `${owner.id} ${item.keywords}`,
+        icon: <item.icon />,
+        searchOnly: true,
+        run: () => void selectModule(owner.id, item.target)
+      });
+    }
+    for (const { id, label, icon: Icon, keywords } of SETTINGS_PAGES) {
+      list.push({
+        id: `settings-${id}`, section: "Settings", label, icon: <Icon />, keywords: `设置 ${keywords}`,
+        searchOnly: true, run: () => setSettingsPage(id)
+      });
+    }
     if (module?.workspace) {
       list.push(
         {
@@ -281,7 +326,7 @@ function WorkbenchShell({
         label: "Settings",
         keywords: "settings preferences 设置",
         icon: <IconSettings />,
-        run: () => setSettingsOpen(true)
+        run: () => setSettingsPage("general")
       },
       {
         id: "app-theme",
@@ -332,7 +377,7 @@ function WorkbenchShell({
           controlsOpen={controlsOpen}
           onNavigate={(item) => void navigate(item.target)}
           onOpenPalette={() => setPaletteOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => setSettingsPage("general")}
           onToggleControls={() => setControlsOpen((value) => !value)}
         />
       ) : null}
@@ -364,13 +409,16 @@ function WorkbenchShell({
             <ModuleChooser
               backendConnected={backendConnected}
               onReady={onNativeTabReady}
-              onSelect={(id) => void selectModule(id)}
+              onSelect={(id, target) => void selectModule(id, target)}
+              onOpenPalette={() => setPaletteOpen(true)}
+              onOpenSettings={() => setSettingsPage("general")}
             />
           )}
         </div>
       </main>
       <CommandPalette open={paletteOpen} commands={commands} onClose={() => setPaletteOpen(false)} />
-      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <ExplorerMenu />
+      <SettingsModal open={settingsPage !== null} initialPage={settingsPage ?? "general"} onClose={() => setSettingsPage(null)} />
       <MultimodalControlDock open={controlsOpen} onClose={() => setControlsOpen(false)} />
     </div>
   );

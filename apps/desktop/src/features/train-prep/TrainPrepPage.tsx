@@ -17,7 +17,9 @@ import {
   prepareTrainPrepValidationSplit,
   startTraining,
   stopTraining,
+  trainingPhase,
   trainingStreamUrl,
+  type TrainingPhase,
   type DatasetTask,
   type TrainPrepMetadataRow,
   type TrainPrepResult
@@ -35,8 +37,7 @@ type LoadState = {
   metadataRows: TrainPrepMetadataRow[];
 };
 
-type CmdMode = "train" | "continue" | "export";
-type TrainPhase = "idle" | "running" | "done" | "error" | "stopped";
+type CmdMode = "train" | "export";
 
 function formatElapsed(seconds: number) {
   const h = Math.floor(seconds / 3600);
@@ -130,7 +131,11 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
   const [log, setLog] = useState("");
 
   // Training execution state
-  const [trainPhase, setTrainPhase] = useState<TrainPhase>("idle");
+  const [trainPhase, setTrainPhase] = useState<TrainingPhase>("idle");
+  const [trainStarting, setTrainStarting] = useState(false);
+  const [stopRequested, setStopRequested] = useState(false);
+  const stopRequestedRef = useRef(false);
+  const [trainConnectionNotice, setTrainConnectionNotice] = useState("");
   const [trainLines, setTrainLines] = useState<string[]>([]);
   const [trainExitCode, setTrainExitCode] = useState<number | null>(null);
   const [trainElapsed, setTrainElapsed] = useState(0);
@@ -164,85 +169,109 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
     }
   }, [trainLines, autoScroll]);
 
-  // Training SSE connection
-  const connectStream = useCallback((resuming: boolean) => {
+  // Training SSE connection (the backend replays its bounded output buffer).
+  const connectStream = useCallback((live: boolean): void => {
     esRef.current?.close();
-    if (!resuming) {
-      setTrainLines([]);
-      setTrainExitCode(null);
-    }
-    setTrainPhase("running");
-    startTimeRef.current = Date.now();
+    setTrainLines([]);
+    setTrainConnectionNotice("");
+    let reconnecting = false;
+
     if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
-    elapsedTimerRef.current = setInterval(() => {
-      setTrainElapsed(Math.floor((Date.now() - startTimeRef.current) / 1000));
-    }, 1000);
+    elapsedTimerRef.current = null;
+    if (live) {
+      setTrainExitCode(null);
+      setTrainPhase("running");
+      startTimeRef.current = Date.now();
+      elapsedTimerRef.current = setInterval(() => {
+        setTrainElapsed(Math.floor((Date.now() - startTimeRef.current) / 1000));
+      }, 1000);
+    }
 
     const es = new EventSource(trainingStreamUrl());
     esRef.current = es;
 
-    es.onmessage = (e) => {
-      setTrainLines((prev) => [...prev, e.data as string]);
+    es.onopen = () => {
+      if (esRef.current !== es) return;
+      if (reconnecting) setTrainLines([]);
+      reconnecting = false;
+      setTrainConnectionNotice("");
     };
 
-    es.addEventListener("done", (e) => {
-      const code = parseInt((e as MessageEvent<string>).data, 10);
-      setTrainExitCode(code);
-      setTrainPhase(code === 0 ? "done" : "error");
+    es.onmessage = (event) => {
+      if (esRef.current === es) setTrainLines((prev) => [...prev, event.data as string]);
+    };
+
+    es.addEventListener("done", (event) => {
+      if (esRef.current !== es) return;
+      const code = Number.parseInt((event as MessageEvent<string>).data, 10);
       if (elapsedTimerRef.current) {
         clearInterval(elapsedTimerRef.current);
         elapsedTimerRef.current = null;
       }
       es.close();
-      esRef.current = null;
+      // Retain the stream identity until this status check completes, so a
+      // newer connection (or unmount) cannot be overwritten by the old check.
+      const apply = (phase: TrainingPhase, exitCode: number | null) => {
+        if (esRef.current !== es) return;
+        esRef.current = null;
+        setTrainPhase(phase);
+        setTrainExitCode(exitCode);
+        setStopRequested(false);
+      };
+      void getTrainingStatus()
+        .then((status) => {
+          if (esRef.current !== es) return;
+          if (status.running) {
+            connectStream(true);
+            return;
+          }
+          apply(trainingPhase(status), status.exitCode);
+        })
+        .catch(() => {
+          if (!live && esRef.current === es) {
+            // Replaying old logs must not turn a known stopped run into an error.
+            esRef.current = null;
+            return;
+          }
+          apply(stopRequestedRef.current ? "stopped" : code === 0 ? "done" : "error", Number.isNaN(code) ? null : code);
+        });
     });
 
     es.onerror = () => {
-      // SSE closed (process ended or network drop); phase will be set by "done" event or left as-is
-      es.close();
-      esRef.current = null;
-      if (elapsedTimerRef.current) {
-        clearInterval(elapsedTimerRef.current);
-        elapsedTimerRef.current = null;
-      }
+      if (esRef.current !== es) return;
+      reconnecting = true;
+      setTrainConnectionNotice("Training output disconnected. Reconnecting…");
+      // Do not assume training stopped. EventSource reconnects automatically.
     };
   }, []);
 
-  // On mount: check if training is already running
+  // Restore the finished status before replaying logs, without pretending an
+  // old run is active or starting another timer.
   useEffect(() => {
     let cancelled = false;
     getTrainingStatus()
       .then((status) => {
-        if (cancelled) return;
-        if (status.running) {
-          connectStream(true);
-        } else if (status.lineCount > 0) {
-          setTrainLines([]);
-          setTrainExitCode(status.exitCode ?? null);
-          setTrainPhase(
-            status.exitCode === 0
-              ? "done"
-              : status.stopped
-                ? "stopped"
-                : status.exitCode != null
-                  ? "error"
-                  : "idle"
-          );
-          // Replay the buffer once to show prior output
-          connectStream(false);
-        }
+        if (cancelled || esRef.current) return;
+        setTrainPhase(trainingPhase(status));
+        setTrainExitCode(status.exitCode);
+        if (status.running || status.lineCount > 0) connectStream(status.running);
       })
       .catch(() => {
-        /* backend not yet started */
+        if (!cancelled) setTrainConnectionNotice("Training status is unavailable.");
       });
     return () => {
       cancelled = true;
       esRef.current?.close();
+      esRef.current = null;
       if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
     };
   }, [connectStream]);
 
   async function handleStartTraining() {
+    if (trainStarting || trainPhase === "running") return;
+    setTrainStarting(true);
+    stopRequestedRef.current = false;
+    setStopRequested(false);
     setTrainLines([]);
     setTrainExitCode(null);
     setTrainElapsed(0);
@@ -250,22 +279,22 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
       ok: false as const,
       message: errMessage(err)
     }));
+    setTrainStarting(false);
     if (!result.ok) {
       showToast(result.message ?? "Failed to start training", { variant: "error" });
       return;
     }
-    connectStream(false);
+    connectStream(true);
   }
 
   async function handleStopTraining() {
+    if (stopRequestedRef.current) return;
+    stopRequestedRef.current = true;
+    setStopRequested(true);
     const result = await stopTraining().catch(() => ({ ok: false, message: "Request failed" }));
-    if (result.ok) {
-      setTrainPhase("stopped");
-      if (elapsedTimerRef.current) {
-        clearInterval(elapsedTimerRef.current);
-        elapsedTimerRef.current = null;
-      }
-    } else {
+    if (!result.ok) {
+      stopRequestedRef.current = false;
+      setStopRequested(false);
       showToast(result.message ?? "Failed to stop", { variant: "error" });
     }
   }
@@ -305,6 +334,8 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
     [state.metadataRows, task]
   );
   const pending = loading || running;
+  const modelPath = cmdModel.trim();
+  const modelRevealPath = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(modelPath) ? modelPath : undefined;
 
   // Auto-generated YOLO command
   const generatedCommand = useMemo(() => {
@@ -404,7 +435,7 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
         message:
           task === "classify"
             ? `Move ~${percent}% of images from train/<class> to val/<class>. Existing val files stop the operation.`
-            : `Move ~${percent}% of image/label pairs from train to val. Existing val files stop the operation.`,
+            : `Aim to move ${percent}% of image/label pairs to val while keeping at least one training example of every class. Existing val files stop the operation.`,
         confirmLabel: "Create split",
         danger: true
       },
@@ -455,9 +486,12 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
       const built = result.builtFilenames?.length ?? 0;
       const errors = result.errors ?? [];
       return {
-        ok: errors.length === 0,
-        message: `Prepared ${built} starred image(s) for the ${task === "detect" ? "Detection" : "Classification"} dataset.`,
-        skipped: Math.max(0, readyNextTraining.length - built),
+        ok: errors.length === 0 && !result.detectSkipped,
+        message: [
+          `Prepared ${task === "detect" ? result.detectImages ?? built : result.clfImages ?? built} starred image(s) for the ${task === "detect" ? "Detection" : "Classification"} dataset.`,
+          ...(result.warnings ?? [])
+        ].join("\n"),
+        skipped: Math.max(0, readyNextTraining.length - built, result.detectSkipped ?? 0),
         failures: errors
       };
     });
@@ -547,7 +581,7 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
                 />
               </label>
             </div>
-            <label style={{ fontSize: 12, color: "var(--muted)", display: "grid", gap: 4 }}>
+            <label data-explorer-path={datasetRoot || undefined} style={{ fontSize: 12, color: "var(--muted)", display: "grid", gap: 4 }}>
               Dataset root
               <input
                 value={datasetRoot || ""}
@@ -584,11 +618,10 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
                 Mode
                 <select value={cmdMode} onChange={(e) => setCmdMode(e.target.value as CmdMode)}>
                   <option value="train">Train new model</option>
-                  <option value="continue">Continue training</option>
                   <option value="export">Export ONNX</option>
                 </select>
               </label>
-              <label>
+              <label data-explorer-path={modelRevealPath}>
                 Model / weights
                 <input
                   value={cmdModel}
@@ -597,6 +630,10 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
                 />
               </label>
             </div>
+
+            {cmdMode === "train" ? (
+              <p className="hint">Using existing weights starts a new run. Resuming an interrupted run is not supported here.</p>
+            ) : null}
 
             {cmdMode !== "export" ? (
               <div className="train-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
@@ -692,18 +729,20 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
                     type="button"
                     className="danger"
                     style={{ minWidth: 72 }}
+                    disabled={stopRequested}
                     onClick={() => void handleStopTraining()}
                   >
-                    ■ Stop
+                    {stopRequested ? "Stopping…" : "Stop"}
                   </button>
                 ) : (
                   <button
                     type="button"
                     className="primary"
                     style={{ minWidth: 72 }}
+                    disabled={trainStarting}
                     onClick={() => void handleStartTraining()}
                   >
-                    ▶ Train
+                    {trainStarting ? "Starting…" : cmdMode === "export" ? "Export ONNX" : "Train"}
                   </button>
                 )}
               </div>
@@ -781,6 +820,7 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
                 </span>
               )}
             </div>
+            {trainConnectionNotice ? <p className="hint" role="status">{trainConnectionNotice}</p> : null}
             <div className="tp-train-controls">
               <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
                 <input
@@ -797,8 +837,11 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
                   onClick={() => {
                     setTrainLines([]);
                     setTrainExitCode(null);
-                    setTrainPhase("idle");
-                    setTrainElapsed(0);
+                    // Clearing the visible log does not change the running job.
+                    if (trainPhase !== "running") {
+                      setTrainPhase("idle");
+                      setTrainElapsed(0);
+                    }
                   }}
                 >
                   Clear
@@ -815,7 +858,7 @@ export function TrainPrepPage({ onReady }: TrainPrepPageProps) {
               ) : (
                 <span className="tp-train-placeholder">
                   {trainPhase === "idle"
-                    ? "Press ▶ Train to start. Output will appear here."
+                    ? "Run a training or export command to see its output here."
                     : "Waiting for output…"}
                 </span>
               )}

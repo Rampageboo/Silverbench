@@ -42,7 +42,7 @@ export async function datasetPreviewImageUrl(datasetRoot: string, relativePath: 
     quality: String(quality)
   });
   const response = await fetch(`${api.API_BASE_URL}/api/files/preview?${params.toString()}`, {
-    cache: "force-cache"
+    cache: "no-cache"
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const url = URL.createObjectURL(await response.blob());

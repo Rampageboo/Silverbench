@@ -14,6 +14,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from character_catalogue import ClipSession, catalogue, related_objects
+from aegis_parts import renderer_visibility, verify_parts
 from native_action import NativeActionRenderer
 from native_toon import NativeToon
 from render_actions import write_frame
@@ -83,11 +84,14 @@ def replay(request):
     if setup.get("left") and setup.get("right"):
         config["facing_bones"] = [setup["left"], setup["right"]]
     mask = setup.get("mask")
+    declared = setup.get("aegisforge")
     renderer = NativeActionRenderer(config, {"blender_action": first["name"], "action_slot": first["slot"]},
-                                    {mask: True} if mask else {})
+                                    renderer_visibility(setup, config))
     if setup["toon"]:
-        renderer.toon = NativeToon(Path(request["toonModule"]), setup["toonConfig"], renderer.meshes)
-    session = ClipSession(renderer, related_objects(rig, setup.get("collection")), mask)
+        meshes = renderer.meshes | set(renderer.part_objects.values()) if declared is not None else renderer.meshes
+        renderer.toon = NativeToon(Path(request["toonModule"]), setup["toonConfig"], meshes)
+    session = ClipSession(renderer, related_objects(rig, setup.get("collection")), mask,
+                          declared["parts"] if declared is not None else ())
 
     output = Path(request["output"])
     records = {}
@@ -99,7 +103,10 @@ def replay(request):
         if entry["slot"] != recipe["action_slot"]:
             raise ValueError(f"Action slot changed for {filename}")
         session.select(entry)
-        session.show_mask(recipe["mask_requested"])
+        if declared is not None:
+            session.show_parts(recipe["part_states"])
+        else:
+            session.show_mask(recipe["mask_requested"])
         scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1
         if base := row.get("geometryBase"):
             scene.render.resolution_x, scene.render.resolution_y = base["size"]
@@ -133,6 +140,10 @@ def replay(request):
             "expression": observed["expression"], "expressionState": renderer.expression_state(),
             "renderedParts": observed["rendered_parts"],
         }
+        if declared is not None:
+            verify_parts(session.parts, recipe["part_states"], observed)
+            records[filename].update(part_states=observed["part_states"], part_tags=observed["part_tags"],
+                                     part_excluded_tags=observed["part_excluded_tags"])
         print("[gallery-progress] " + json.dumps({"total": len(request["shots"]), "completed": len(records),
                                                  "shot": filename}), flush=True)
     atomic_json(output / "rendered.json", records)

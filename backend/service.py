@@ -20,7 +20,8 @@ from .mask_noise import save_one as mask_noise_save_one
 from .mask_noise import save_temp_image as mask_noise_save_temp_image
 from .mask_noise import settings_from_json as mask_noise_settings_from_json
 from .image_safety import open_image_checked
-from .path_access import PathAccess
+from .path_access import PathAccess, child_inside_authorized_root
+from .label_store import read_label, write_label, require_unique_label, workspace_lock
 from .pt_safety import assert_safe_pt_file
 from .ui_orchestrator_predictions import build_predictions
 from .ui_orchestrator_store import load_ui_map, save_ui_map
@@ -41,7 +42,7 @@ from .image_pool import mark_image_pool_seen
 from .media_import import import_media_files, list_workspace_videos
 from .app_settings import forget_workspace, read_settings, remember_workspace, write_settings
 from .classes_store import classify_classes, read_classes
-from .dataset_export import export_dataset, export_dirs
+from .dataset_export import export_dataset, export_dirs, preview_image_detection_export, read_default_export_receipt
 from .image_status import status_payload, upsert_status_rows
 from .image_pool_backup import backup_stats, ensure_image_backup, ensure_label_backup, restore_image_backup
 from .image_pool_cleanup import (
@@ -50,7 +51,7 @@ from .image_pool_cleanup import (
     find_image_pool_duplicates,
 )
 from .workspace import infer_dataset_task, list_dataset_files, list_workspace_files, open_folder, workspace_info
-from .workspace_layout import WorkspaceLayout, create_workspace, layout_payload, open_workspace
+from .workspace_layout import IMAGE_EXTENSIONS, WorkspaceLayout, create_workspace, layout_payload, open_workspace
 from .workspace_migration import execute_migration, finish_migration, has_pending_migration, plan_migration, rollback_migration
 from .workspace_session import lite_session, read_session, write_session
 from .workspace_versions import create_snapshot, delete_snapshot, read_versions, restore_snapshot
@@ -102,8 +103,20 @@ class BackendService:
         self._auto_label_model_lock = threading.Lock()
         self._handlers = self._build_handlers()
 
+    def shutdown_blockers(self) -> list[str]:
+        return [
+            label for store, label in (
+                (self._capture_jobs, "Video frame capture is still running."),
+                (self._pt_jobs, "Local image inference is still running."),
+                (self._build_jobs, "A dataset export is still running."),
+            )
+            if store.has_active()
+        ]
+
     def _build_handlers(self) -> dict[str, Callable[[list[Any]], object]]:
         return {
+            "readLabelFile": self._handle_readLabelFile,
+            "writeLabelFile": self._handle_writeLabelFile,
             "ping": self._handle_ping,
             "torchRuntimeInfo": self._handle_torchRuntimeInfo,
             "chooseDirectory": self._handle_chooseDirectory,
@@ -156,6 +169,8 @@ class BackendService:
             "listClfDatasetClasses": self._handle_listClfDatasetClasses,
             "upsertMetadataRows": self._handle_upsertMetadataRows,
             "getWorkspaceClasses": self._handle_getWorkspaceClasses,
+            "previewImageDetectionExport": self._handle_previewImageDetectionExport,
+            "getDefaultDatasetExport": self._handle_getDefaultDatasetExport,
             "startExportDataset": self._handle_startExportDataset,
             "getBuildJob": self._handle_getBuildJob,
             "ensureImagePoolBackup": self._handle_ensureImagePoolBackup,
@@ -340,7 +355,14 @@ class BackendService:
             return json.dumps(list_dataset_files(root_path), ensure_ascii=False)
 
     def _handle_readTextFile(self, args: list[Any]) -> object:
-            return self.path_access.safe_child_path(args[0], args[1]).read_text(encoding="utf-8", errors="replace")
+        path = self.path_access.safe_child_path(args[0], args[1])
+        allow_missing = len(args) > 2 and args[2] is True
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            if allow_missing:
+                return ""
+            raise
 
     def _handle_readLabelTextsBatch(self, args: list[Any]) -> object:
             root_path = self.path_access.require_path(args[0])
@@ -350,10 +372,12 @@ class BackendService:
             for relative_path in json.loads(args[1] or "[]"):
                 if not relative_path or not isinstance(relative_path, str):
                     continue
+                # This batch already authorized root_path. Keep resolving
+                # each child, but don't resolve the same root for every file.
+                path = child_inside_authorized_root(root_path, relative_path)
                 try:
-                    path = self.path_access.safe_child_path(args[0], relative_path)
-                    labels[relative_path] = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-                except (OSError, ValueError):
+                    labels[relative_path] = path.read_text(encoding="utf-8")
+                except FileNotFoundError:
                     labels[relative_path] = ""
             return json.dumps(labels, ensure_ascii=False)
 
@@ -369,9 +393,27 @@ class BackendService:
 
     def _handle_writeTextFile(self, args: list[Any]) -> object:
             path = self.path_access.safe_child_path(args[0], args[1])
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(args[2], encoding="utf-8")
+            try:
+                layout = open_workspace(args[0])
+            except ValueError:
+                layout = None
+            if layout and path.parent == layout.image_labels.resolve():
+                with workspace_lock(layout):
+                    matches = [p.name for p in layout.media.iterdir() if p.stem.casefold() == path.stem.casefold() and p.suffix.lower() in IMAGE_EXTENSIONS]
+                    for name in matches:
+                        require_unique_label(layout, name)
+                    write_text_atomic(path, args[2])
+                return True
+            write_text_atomic(path, args[2])
             return True
+
+    def _handle_readLabelFile(self, args: list[Any]) -> object:
+        return read_label(self._layout(args[0]), str(args[1]))
+
+    def _handle_writeLabelFile(self, args: list[Any]) -> object:
+        if len(args) != 4:
+            raise ValueError("A label version from a successful read is required.")
+        return write_label(self._layout(args[0]), str(args[1]), str(args[2]), args[3])
 
     def _handle_readFileBase64(self, args: list[Any]) -> object:
             path = self.path_access.safe_child_path(args[0], args[1])
@@ -584,6 +626,15 @@ class BackendService:
 
     # ── Dataset export ──────────────────────────────────────────────────────
 
+    def _handle_previewImageDetectionExport(self, args: list[Any]) -> object:
+        filenames = args[1] if len(args) > 1 else None
+        if filenames is not None and not isinstance(filenames, list):
+            raise ValueError("Export selection must be a list of filenames.")
+        return preview_image_detection_export(self._layout(args[0]), filenames)
+
+    def _handle_getDefaultDatasetExport(self, args: list[Any]) -> object:
+        return read_default_export_receipt(self._layout(args[0]))
+
     def _handle_startExportDataset(self, args: list[Any]) -> object:
         layout = self._layout(args[0])
         raw = args[1] if len(args) > 1 else {}
@@ -608,6 +659,7 @@ class BackendService:
                     rebuild=rebuild,
                     filenames=filenames,
                     progress=update,
+                    phase=lambda detail: self._build_jobs.update(job_id, {"detail": detail}),
                     link=bool(options.get("link")),
                 )
                 ok = bool(result.get("ok", True))
@@ -652,7 +704,7 @@ class BackendService:
         return find_image_pool_duplicates(self._layout(args[0]))
 
     def _handle_clearImagePoolDuplicates(self, args: list[Any]) -> object:
-        return clear_image_pool_duplicates(self._layout(args[0]))
+        return clear_image_pool_duplicates(self._layout(args[0]), str(args[1]) if len(args) > 1 else None)
 
     def _handle_deletePoolImageCompletely(self, args: list[Any]) -> object:
         return delete_pool_image_completely(self._layout(args[0]), str(args[1]))

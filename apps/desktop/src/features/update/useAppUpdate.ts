@@ -2,6 +2,8 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { appInfo, prepareForUpdate, retryRuntime, type AppInfo } from "../../lib/appRuntime";
+import { cancelDesktopStop, installPreparedUpdate, prepareDesktopStop } from "./desktopLifecycle";
+import { useDesktopClose } from "./useDesktopClose";
 
 const RECHECK_MS = 6 * 60 * 60 * 1000;
 
@@ -31,6 +33,8 @@ export function useAppUpdate(): UpdateState {
   const [error, setError] = useState("");
   const [lastChecked, setLastChecked] = useState<Date | null>(null);
   const busy = useRef(false);
+  const installing = useRef(false);
+  useDesktopClose(installing);
 
   const runCheck = useCallback(async (packaged: boolean) => {
     if (!packaged || busy.current) return;
@@ -64,7 +68,7 @@ export function useAppUpdate(): UpdateState {
     busy.current = true;
     setError("");
     setProgress({ done: 0, total: null });
-    let stopped = false;
+    installing.current = true;
     try {
       await update.download((event) => {
         if (event.event === "Started") setProgress({ done: 0, total: event.data.contentLength ?? null });
@@ -74,16 +78,21 @@ export function useAppUpdate(): UpdateState {
             total: current?.total ?? null
           }));
       });
-      await prepareForUpdate();
-      stopped = true;
-      await update.install();
-      await relaunch();
+      // Downloads may take minutes; new work could have started since the click.
+      await installPreparedUpdate({
+        prepare: prepareDesktopStop,
+        stop: prepareForUpdate,
+        install: () => update.install(),
+        relaunch,
+        recover: retryRuntime,
+        cancel: cancelDesktopStop
+      });
     } catch (reason) {
       setError(`Update failed: ${reason instanceof Error ? reason.message : String(reason)}`);
       setProgress(null);
-      if (stopped) await retryRuntime(); // bring the backend back; the old version keeps working
     } finally {
       busy.current = false;
+      installing.current = false;
     }
   }, [update]);
 

@@ -1,5 +1,7 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { datasetPreviewImageUrl } from "../dataset-review/datasetAssets";
+import { beforeLabelNavigation } from "../box-label/labelNavigation";
 import { isFlaggedFile, isNextTrainingFile, isReviewedFile } from "../image-pool/metadata";
 import { getAnnotationFrameUrl } from "../video/videoAnnotationApi";
 import type { BoxLabelModel } from "../box-label/useBoxLabel";
@@ -11,6 +13,7 @@ export type LabelMediaSelection =
   | { kind: "image"; index: number };
 
 type Props = {
+  workspaceRoot: string;
   pool: BoxLabelModel;
   videoSession: VideoAnnotationSession;
   selection: LabelMediaSelection;
@@ -22,7 +25,7 @@ type Props = {
 };
 
 type MediaItem =
-  | { kind: "video"; index: number; key: string; name: string; detail: string; previewSeconds: number; taskDetail: string }
+  | { kind: "video"; index: number; key: string; name: string; imagePath: string; detail: string; previewSeconds: number; taskDetail: string }
   | { kind: "image"; index: number; key: string; name: string; imagePath: string; reviewed: boolean; flagged: boolean; nextTraining: boolean };
 
 function formatDuration(seconds: number) {
@@ -119,6 +122,7 @@ const MEDIA_FILTERS = [
 ] as const;
 
 export function LabelMediaGrid({
+  workspaceRoot,
   pool,
   videoSession,
   selection,
@@ -133,6 +137,7 @@ export function LabelMediaGrid({
       kind: "video",
       index,
       key: `video:${video.path}`,
+      imagePath: video.path,
       name: video.name || video.path.split(/[/\\]/).at(-1) || "Video",
       detail: formatDuration(video.duration),
       previewSeconds: thumbnailPreviewSeconds(video.duration),
@@ -216,15 +221,18 @@ export function LabelMediaGrid({
           <div className="lwb-media-grid">
             {mediaItems.map((item) => {
               const active = `${item.kind}:${item.index}` === activeKey;
+              const itemRoot = item.kind === "video" ? workspaceRoot : pool.datasetRoot;
               const shiftSelected = item.kind === "image" && pool.shiftSelectedBasenames.has(item.name);
               return (
                 <button
                   type="button"
                   key={item.key}
+                  data-explorer-path={itemRoot && item.imagePath ? workspaceAbsolute(itemRoot, item.imagePath) : undefined}
                   ref={active ? activeTileRef : null}
                   className={`lwb-media-tile${active ? " active" : ""}${shiftSelected ? " shift-selected" : ""}${item.kind === "image" && item.reviewed ? " reviewed" : ""}${item.kind === "image" && item.flagged ? " flagged" : ""}${item.kind === "image" && item.nextTraining ? " next-training" : ""}`}
                   title={item.name}
-                  onClick={(event) => {
+                  onClick={async (event) => {
+                    if (!(await beforeLabelNavigation())) return;
                     if (item.kind === "image") {
                       const modifierSelect = event.shiftKey || event.ctrlKey || event.metaKey;
                       if (modifierSelect && selection.kind !== "image") {

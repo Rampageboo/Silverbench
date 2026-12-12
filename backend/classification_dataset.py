@@ -32,7 +32,11 @@ def move_images_to_class(root: Path, image_paths: list[str], class_name: str) ->
                 continue
             target_dir = _target_class_dir_for_image(root_path, relative_path, safe_name)
             target_dir.mkdir(parents=True, exist_ok=True)
-            target = unique_path(target_dir / source.name)
+            original_target = target_dir / source.name
+            if original_target.resolve() == source:
+                skipped.append({"path": relative_path, "reason": "Already in this class."})
+                continue
+            target = unique_path(original_target)
             shutil.move(str(source), str(target))
             _cleanup_empty_parents(source.parent, root_path)
             moved.append({
@@ -115,38 +119,34 @@ def move_val_back_to_train(root: Path) -> dict[str, Any]:
         safe_class = _safe_class_name(class_dir.name)
         train_class_dir = train_dir / safe_class
         train_class_dir.mkdir(parents=True, exist_ok=True)
-        existing_lower = {
-            item.name.lower()
-            for item in train_class_dir.iterdir()
-            if item.is_file()
-        }
+        occupied = {item.relative_to(train_class_dir).as_posix().casefold() for item in train_class_dir.rglob("*")}
 
-        for source in sorted(class_dir.iterdir(), key=lambda path: path.name.lower()):
+        for source in sorted(class_dir.rglob("*")):
             if not source.is_file() or source.suffix.lower() not in IMAGE_EXTENSIONS:
                 continue
             stats["scanned"] += 1
-            dest_name = source.name
-            renamed = False
-            if dest_name.lower() in existing_lower:
-                candidate = unique_path(train_class_dir / dest_name)
-                dest_name = candidate.name
-                renamed = True
-            target = train_class_dir / dest_name
+            relative = source.relative_to(class_dir)
+            candidate = relative
+            index = 2
+            while candidate.as_posix().casefold() in occupied:
+                candidate = relative.with_name(f"{relative.stem}_{index}{relative.suffix}")
+                index += 1
+            target = train_class_dir / candidate
             try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    raise FileExistsError(f"Destination already exists: {target}")
                 shutil.move(str(source), str(target))
-                existing_lower.add(dest_name.lower())
+                occupied.add(candidate.as_posix().casefold())
                 stats["moved"] += 1
-                if renamed:
-                    stats["renamed"] += 1
-            except Exception as error:
+                stats["renamed"] += int(candidate != relative)
+            except OSError as error:
                 stats["failed"] += 1
-                failures.append(f"val/{safe_class}/{source.name}: {error}")
+                failures.append(f"val/{safe_class}/{relative.as_posix()}: {error}")
 
-        try:
-            next(class_dir.iterdir())
-        except StopIteration:
+        for directory in sorted([class_dir, *(path for path in class_dir.rglob("*") if path.is_dir())], reverse=True):
             try:
-                class_dir.rmdir()
+                directory.rmdir()
                 stats["removedDirs"] += 1
             except OSError:
                 pass

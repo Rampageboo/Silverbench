@@ -1,15 +1,23 @@
 import { useEffect, useState } from "react";
 import { useDebouncedValue } from "../../hooks/useDebouncedValue";
-import { galleryApi, galleryImageUrl, type LoraReviewEvidence, type LoraReviewFlag, type LoraReviewKind, type PromptOptions } from "./galleryApi";
+import { AssetInspectorHeader, type PreviewControls } from "./AssetInspectorHeader";
+import { galleryApi, type GalleryAsset, type LoraReviewEvidence, type LoraReviewFlag, type LoraReviewKind, type PromptOptions } from "./galleryApi";
 import { formatProbability, shouldObscure } from "./galleryDomain";
 import { errorText } from "./useGallery";
 
 export const REVIEW_LABELS: Record<LoraReviewKind, string> = { "fix-tags": "需改标签", rerender: "需补渲" };
 
+const REVIEW_TABS = { flags: "复核", captions: "训练文本", scores: "模型分数" };
+export type ReviewSection = keyof typeof REVIEW_TABS;
+
 export function LoraReviewPanel({
-  id, rootId, revision, options, revealAll, onChange
+  id, rootId, revision, options, revealAll, onChange, item, preview, section, onSection
 }: {
   id: string;
+  item?: Pick<GalleryAsset, "filename" | "width" | "height" | "format" | "path"> | null;
+  preview: PreviewControls;
+  section: ReviewSection;
+  onSection: (key: ReviewSection) => void;
   rootId?: string;
   revision: number;
   options: PromptOptions;
@@ -22,8 +30,7 @@ export function LoraReviewPanel({
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [revealed, setRevealed] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+
 
   useEffect(() => {
     const controller = new AbortController();
@@ -60,20 +67,24 @@ export function LoraReviewPanel({
       {error || "正在读取审核证据…"}
     </div></aside>;
   }
-  const obscured = shouldObscure(evidence.contentRating, revealAll) && !revealed;
+  const obscured = shouldObscure(evidence.contentRating, revealAll);
   const shot = evidence.original;
   return (
-    <aside className="gal-detail" aria-label="LoRA 审核详情">
-      <div className="gal-detail__scroll lora-review">
-        <header className="gal-section">
-          <h2 className="lora-review__filename">{evidence.filename}</h2>
-          {obscured ? <button type="button" onClick={() => setRevealed(true)}>显示图片</button> :
-            evidence.missing ? <p className="gal-muted">原图离线</p> :
-              <button className="lora-review__image" type="button" aria-label={expanded ? "缩小原图" : "放大原图"}
-                onClick={() => setExpanded((value) => !value)}>
-                <img className={expanded ? "is-expanded" : undefined} src={galleryImageUrl(id, true)} alt={evidence.filename} />
-              </button>}
-        </header>
+    <aside className="sb-inspector asset-inspector" aria-label="LoRA 审核详情"
+      data-explorer-gallery={id} data-explorer-gallery-root={rootId} data-explorer-path={item?.path}>
+      <AssetInspectorHeader {...preview} id={id} filename={evidence.filename} path={item?.path}
+        missing={evidence.missing} obscured={obscured}
+        facts={item ? `${item.width} × ${item.height} · ${item.format.toUpperCase()}` : (shot.action || "LoRA")} />
+      <div className="sb-inspector__tabs" role="group" aria-label="审核视图">
+        {(Object.keys(REVIEW_TABS) as ReviewSection[]).map((key) => (
+          <button key={key} type="button" aria-pressed={section === key} onClick={() => onSection(key)}>
+            {REVIEW_TABS[key]}{key === "flags" && evidence.flags.length ? ` (${evidence.flags.length})` : ""}
+          </button>
+        ))}
+      </div>
+      <div className="sb-inspector__body lora-review" key={section}>
+        {error ? <p className="asset-save-error" role="alert">{error}</p> : null}
+        {section === "flags" ? <>
         <section className="gal-section">
           <h3 className="gal-section__title">审核标记</h3>
           {evidence.flags.length ? evidence.flags.map((flag) => (
@@ -87,15 +98,8 @@ export function LoraReviewPanel({
           )) : <p className="gal-muted">暂无待处理标记</p>}
           <label className="gal-field">
             <span>标记原因</span>
-            <textarea value={reason} maxLength={1500} rows={2} onChange={(event) => setReason(event.target.value)} />
+            <textarea value={reason} disabled={busy} placeholder="记录需要修改或补渲的原因…" maxLength={1500} rows={3} onChange={(event) => setReason(event.target.value)} />
           </label>
-          <div className="gal-job__actions">
-            {(["fix-tags", "rerender"] as const).map((kind) => (
-              <button key={kind} className="ui-btn--sm" type="button" disabled={busy || !reason.trim()}
-                onClick={() => void update(kind)}>{REVIEW_LABELS[kind]}</button>
-            ))}
-          </div>
-          {error ? <p className="ui-error" role="alert">{error}</p> : null}
         </section>
         <section className="gal-section">
           <h3 className="gal-section__title">原始标签</h3>
@@ -104,7 +108,7 @@ export function LoraReviewPanel({
           {shot.tags.length ? <p>{shot.tags.join(" · ")}</p> : null}
           {Object.entries(shot.parts).map(([part, shown]) => <span className="gal-tag" key={part}>{part} · {shown ? "显示" : "隐藏"}</span>)}
         </section>
-        <section className="gal-section">
+        </> : section === "captions" ? <section className="gal-section">
           <h3 className="gal-section__title">训练 Caption</h3>
           {(["noobai", "anima"] as const).map((format) => (
             <label className="gal-field" key={format}>
@@ -113,8 +117,7 @@ export function LoraReviewPanel({
               {evidence.trainingIssues?.[format]?.length ? <span className="gal-warn">{evidence.trainingIssues[format].join(" · ")}</span> : null}
             </label>
           ))}
-        </section>
-        <section className="gal-section">
+        </section> : <section className="gal-section">
           <h3 className="gal-section__title">WD / PixAI 分数</h3>
           <label className="gal-field"><span>搜索标签</span>
             <input value={scoreQuery} maxLength={100} onChange={(event) => setScoreQuery(event.target.value)} />
@@ -133,8 +136,16 @@ export function LoraReviewPanel({
               </ul>
             </div>
           )) : <p className="gal-muted">这张图暂无模型分数。</p>}
-        </section>
+        </section>}
       </div>
+      {section === "flags" ? (
+        <footer className="sb-inspector__footer asset-flag-actions">
+          {(["fix-tags", "rerender"] as const).map((kind) => (
+            <button key={kind} type="button" disabled={busy || !reason.trim()}
+              onClick={() => void update(kind)}>{REVIEW_LABELS[kind]}</button>
+          ))}
+        </footer>
+      ) : null}
     </aside>
   );
 }

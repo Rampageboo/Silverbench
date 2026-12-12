@@ -451,7 +451,7 @@
     font-size: var(--fs-md);
   }
 
-  .app-confirm-backdrop {
+  .app-confirm-dialog::backdrop {
     background: var(--c-scrim);
     animation: ui-fade-in var(--dur) var(--ease);
   }

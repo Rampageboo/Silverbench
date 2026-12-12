@@ -298,7 +298,11 @@ def create_server(bridge: YoloWorkBenchBridge | None = None) -> FastMCP:
 
     @server.tool(annotations=_stateful("Inspect or render the workspace pilot"))
     def lora_workspace_render(folder: str, setup: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Inspect the selected character, or start a pilot with the inspected rig setup on the assigned preparation GPU."""
+        """Inspect the selected rig and its AegisForge parts, or render on the assigned preparation GPU.
+
+        Pass the inspected setup with optional partTraining (toggle, on, or off) and partTags
+        (tags_on and tags_off arrays) overrides keyed by part ID.
+        """
         folder = workspace_folder(folder)
         info = tools.backend.post_json("/api/gallery/lora-workspace/open", {"folder": folder})
         request = {key: info["resolved"][key] for key in ("roleFolder", "model")}

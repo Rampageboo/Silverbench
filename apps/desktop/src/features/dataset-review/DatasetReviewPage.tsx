@@ -1,5 +1,7 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useState } from "react";
 import { useWorkspace } from "../../app/useWorkspace";
+import { useRevealInExplorer } from "../../components/ExplorerMenu";
 import { useToast } from "../../components/useToast";
 import { errMessage } from "../../lib/errors";
 import { DatasetReviewGallery } from "./DatasetReviewGallery";
@@ -9,13 +11,15 @@ import { useDatasetReview } from "./useDatasetReview";
 import "./datasetReview.css";
 
 type DatasetReviewPageProps = {
+  active?: boolean;
   onReady?: () => void;
   onStatusText?: (text: string) => void;
 };
 
-export function DatasetReviewPage({ onReady, onStatusText }: DatasetReviewPageProps) {
+export function DatasetReviewPage({ active = true, onReady, onStatusText }: DatasetReviewPageProps) {
   const { workspaceRoot, chooseWorkspaceFolder, setActiveTab } = useWorkspace();
   const { showToast } = useToast();
+  const reveal = useRevealInExplorer();
   const showError = useCallback(
     (err: unknown) => showToast(errMessage(err), { variant: "error" }),
     [showToast]
@@ -25,15 +29,17 @@ export function DatasetReviewPage({ onReady, onStatusText }: DatasetReviewPagePr
   const [reviewMode, setReviewMode] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [cropMenu, setCropMenu] = useState<{ x: number; y: number; classId: number } | null>(null);
-  const [detectMenu, setDetectMenu] = useState<{ x: number; y: number } | null>(null);
+  const [detectMenu, setDetectMenu] = useState<{ x: number; y: number; path?: string } | null>(null);
 
   const { currentPair, navigate, currentIndex, pairs } = review;
+  const detectMenuPath = detectMenu?.path;
 
   useEffect(() => {
-    onStatusText?.(review.status || review.error);
-  }, [onStatusText, review.status, review.error]);
+    if (active) onStatusText?.(review.status || review.error);
+  }, [active, onStatusText, review.status, review.error]);
 
   useEffect(() => {
+    if (!active || review.pending || lightboxIndex !== null) return;
     function onKeyDown(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName.toLowerCase();
@@ -66,7 +72,7 @@ export function DatasetReviewPage({ onReady, onStatusText }: DatasetReviewPagePr
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [currentIndex, navigate, review]);
+  }, [active, currentIndex, lightboxIndex, navigate, review]);
 
   useEffect(() => {
     if (!cropMenu && !detectMenu) return;
@@ -205,7 +211,12 @@ export function DatasetReviewPage({ onReady, onStatusText }: DatasetReviewPagePr
             if (!review.canSendToDetect) return;
             event.preventDefault();
             review.selectGallery(index, { ctrlKey: event.ctrlKey, shiftKey: event.shiftKey, metaKey: event.metaKey });
-            setDetectMenu({ x: event.clientX, y: event.clientY });
+            const imagePath = pairs[index]?.imagePath;
+            setDetectMenu({
+              x: event.clientX,
+              y: event.clientY,
+              path: imagePath && review.datasetRoot ? workspaceAbsolute(review.datasetRoot, imagePath) : undefined
+            });
           }}
         />
 
@@ -327,11 +338,19 @@ export function DatasetReviewPage({ onReady, onStatusText }: DatasetReviewPagePr
           >
             Send selected to Detect ({review.selectedPairs.length})
           </button>
+          {detectMenuPath ? (
+            <button type="button" onClick={() => {
+              setDetectMenu(null);
+              void reveal(detectMenuPath);
+            }}>
+              Open in File Explorer
+            </button>
+          ) : null}
         </div>
       ) : null}
 
       <DatasetReviewLightbox
-        open={lightboxIndex !== null}
+        open={active && lightboxIndex !== null}
         datasetRoot={review.datasetRoot}
         pairs={pairs}
         index={lightboxIndex ?? 0}

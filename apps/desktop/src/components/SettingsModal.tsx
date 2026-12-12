@@ -27,6 +27,7 @@ import "./settings.css";
 
 type SettingsModalProps = {
   open: boolean;
+  initialPage?: SettingsPage;
   onClose: () => void;
 };
 
@@ -40,21 +41,23 @@ const STARTUP_OPTIONS: StartupOption[] = [
   { value: "minimal", title: "Compact" }
 ];
 
-const SETTINGS_PAGES = [
-  { id: "general", label: "General", icon: IconSettings },
-  { id: "models", label: GALLERY_SETTINGS_LABELS.models, icon: IconTag },
-  { id: "tagging", label: GALLERY_SETTINGS_LABELS.tagging, icon: IconSliders },
-  { id: "comfyui", label: GALLERY_SETTINGS_LABELS.comfyui, icon: IconFlow },
-  { id: "workspace", label: "Workspace", icon: IconFolder },
-  { id: "updates", label: "Updates", icon: IconDownload }
+export const SETTINGS_PAGES = [
+  { id: "general", label: "General", icon: IconSettings, keywords: "通用 主题 外观 启动 appearance startup theme" },
+  { id: "models", label: GALLERY_SETTINGS_LABELS.models, icon: IconTag, keywords: "模型 打标 WD PixAI GPU" },
+  { id: "tagging", label: GALLERY_SETTINGS_LABELS.tagging, icon: IconSliders, keywords: "标签 打标 低负载 温度 阈值 cooldown thermal thresholds" },
+  { id: "comfyui", label: GALLERY_SETTINGS_LABELS.comfyui, icon: IconFlow, keywords: "控制图 server control maps" },
+  { id: "workspace", label: "Workspace", icon: IconFolder, keywords: "工作区 路径 文件夹" },
+  { id: "updates", label: "Updates", icon: IconDownload, keywords: "更新 版本 about version" }
 ] as const;
 
-type SettingsPage = (typeof SETTINGS_PAGES)[number]["id"];
+export type SettingsPage = (typeof SETTINGS_PAGES)[number]["id"];
 
-export function SettingsModal({ open, onClose }: SettingsModalProps) {
+export function SettingsModal({ open, initialPage = "general", onClose }: SettingsModalProps) {
   const [mode, setMode] = useState<StartupOverlayMode>(readStartupOverlayMode);
   const [theme, setTheme] = useState<AppTheme>(readAppTheme);
-  const [page, setPage] = useState<SettingsPage>("general");
+  const [page, setPage] = useState<SettingsPage>(initialPage);
+  const [modeStatus, setModeStatus] = useState<"idle" | "saving" | "error">("idle");
+  const modeRevision = useRef(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const { workspace } = useWorkspace();
@@ -74,26 +77,35 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
 
   useEffect(() => {
     if (!open) return;
+    setPage(initialPage);
     setMode(readStartupOverlayMode());
     setTheme(readAppTheme());
+    const revision = modeRevision.current;
     let cancelled = false;
     appSettings()
       .then((settings) => {
-        if (cancelled) return;
+        if (cancelled || revision !== modeRevision.current || revision !== 0) return;
         if (settings.startupOverlayMode) {
           setMode(normalizeStartupOverlayMode(settings.startupOverlayMode));
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled && revision === modeRevision.current) setMode(readStartupOverlayMode());
+      });
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, initialPage]);
 
   function selectMode(next: StartupOverlayMode) {
+    modeRevision.current += 1;
     setMode(next);
     writeStartupOverlayMode(next);
-    void writeAppSettings({ startupOverlayMode: next }).catch(() => {});
+    setModeStatus("saving");
+    void writeAppSettings({ startupOverlayMode: next }).then(
+      () => setModeStatus("idle"),
+      () => setModeStatus("error")
+    );
   }
 
   function selectTheme(next: AppTheme) {
@@ -202,12 +214,19 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                         role="radio"
                         aria-checked={mode === option.value}
                         aria-pressed={mode === option.value}
+                        disabled={modeStatus === "saving"}
                         onClick={() => selectMode(option.value)}
                       >
                         {option.title}
                       </button>
                     ))}
                   </div>
+                  {modeStatus === "error" ? (
+                    <div role="alert" className="ui-error">
+                      Could not save the startup preference to the backend.{" "}
+                      <button type="button" onClick={() => selectMode(mode)}>Retry</button>
+                    </div>
+                  ) : null}
                 </section>
               </>
             ) : null}

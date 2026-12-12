@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createSnapshot,
   deleteSnapshot,
+  getDefaultDatasetExport,
   listSnapshots,
   openDirectory,
+  previewImageDetectionExport,
   restoreSnapshot,
+  type DefaultDatasetExport,
   type ExportResult,
+  type ImageDetectionExportPreview,
   type WorkspaceSnapshot
 } from "../../api";
 import { YOLO_NAV_GROUPS, type NavItem } from "../../app/navigation";
-import { workspaceDisplayName } from "../../workspace/layout";
+import { WORKSPACE_PATHS, workspaceAbsolute, workspaceDisplayName } from "../../workspace/layout";
 import { useWorkspace } from "../../app/useWorkspace";
 import { IconChevronRight, IconLayers } from "../../ui/icons";
 import { useImagePoolBadge } from "../image-pool/useImagePoolBadge";
@@ -32,23 +36,98 @@ function formatTime(iso: string) {
 }
 
 /** Datasets are products of the workspace: written fresh into exports/dataset on demand. */
-function ExportCard({ root }: { root: string }) {
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+function ExportCard({ root, active }: { root: string; active: boolean }) {
+  const { openBoxLabel } = useWorkspace();
+  const [progress, setProgress] = useState<{ done: number; total: number; detail: string } | null>(null);
   const [result, setResult] = useState<Partial<ExportResult> | null>(null);
   const [error, setError] = useState("");
+
+  const [receipt, setReceipt] = useState<DefaultDatasetExport | null>(null);
+  const [receiptError, setReceiptError] = useState("");
+  const latestReceipt = useRef(0);
+  const [preflight, setPreflight] = useState<ImageDetectionExportPreview | null>(null);
+  const [preflightBusy, setPreflightBusy] = useState(false);
+  const [preflightError, setPreflightError] = useState("");
+  const [problemPages, setProblemPages] = useState({ missing: 0, unreviewedEmpty: 0, invalid: 0 });
+  const problemsByStatus = useMemo(() => {
+    type Problem = ImageDetectionExportPreview["problems"][number];
+    const groups: Record<Problem["status"], Problem[]> = { missing: [], unreviewedEmpty: [], invalid: [] };
+    for (const problem of preflight?.problems ?? []) groups[problem.status].push(problem);
+    return groups;
+  }, [preflight]);
+
+  async function checkDetectionExport() {
+    setPreflightBusy(true);
+    setProblemPages({ missing: 0, unreviewedEmpty: 0, invalid: 0 });
+    setPreflight(null);
+    setPreflightError("");
+    try {
+      setPreflight(await previewImageDetectionExport(root));
+    } catch (err) {
+      setPreflightError(errMessage(err));
+    } finally {
+      setPreflightBusy(false);
+    }
+  }
+
+  function downloadDetectionProblems() {
+    if (!preflight?.problems.length) return;
+    const report = { stillImagesChecked: preflight.total, problems: preflight.problems };
+    const blob = new Blob([JSON.stringify(report, null, 2) + "\n"], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "detection-preflight-problems.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  const refreshReceipt = useCallback(async () => {
+    const ticket = ++latestReceipt.current;
+    try {
+      const saved = await getDefaultDatasetExport(root);
+      if (ticket !== latestReceipt.current) return;
+      setReceipt(saved);
+      setReceiptError("");
+      return saved;
+    } catch {
+      if (ticket !== latestReceipt.current) return;
+      setReceipt(null);
+      setReceiptError("Could not check the saved export. Reopen Library to retry.");
+    }
+  }, [root]);
+
+  useEffect(() => {
+    if (!active) return;
+    void refreshReceipt();
+    return () => { latestReceipt.current++; };
+  }, [active, refreshReceipt]);
+
+  async function openSavedExport() {
+    const saved = await refreshReceipt();
+    if (saved?.status !== "available") return;
+    try {
+      if (!(await openDirectory(saved.exportRoot))) setReceiptError("Could not open the last export folder.");
+    } catch (err) {
+      setReceiptError(errMessage(err));
+    }
+  }
 
   async function exportDataset() {
     setError("");
     setResult(null);
-    setProgress({ done: 0, total: 1 });
+    setPreflight(null);
+    setPreflightError("");
+    setProgress({ done: 0, total: 1, detail: "Preparing export…" });
     try {
       setResult(
-        await runExportDatasetJob(root, { rebuild: true }, (done, total) => setProgress({ done, total }))
+        await runExportDatasetJob(root, { rebuild: true }, (done, total, detail) => setProgress({ done, total, detail }))
       );
     } catch (err) {
       setError(errMessage(err));
     } finally {
       setProgress(null);
+      void refreshReceipt();
     }
   }
 
@@ -56,12 +135,98 @@ function ExportCard({ root }: { root: string }) {
     <section className="ui-card ov-versions">
       <div className="ui-card__head">
         <div className="ui-card__title">Dataset export</div>
-        <button type="button" onClick={() => void exportDataset()} disabled={progress !== null}>
-          {progress ? `Exporting ${progress.done}/${progress.total}…` : "Export dataset"}
-        </button>
+        <div className="ov-export__actions">
+          <button type="button" onClick={() => void checkDetectionExport()} disabled={preflightBusy || progress !== null}>
+            {preflightBusy ? "Checking…" : "Check detection export"}
+          </button>
+          <button type="button" onClick={() => void exportDataset()} disabled={preflightBusy || progress !== null}>
+            {progress ? `Exporting ${progress.done}/${progress.total}…` : "Export dataset"}
+          </button>
+        </div>
       </div>
+      {preflight && (
+        <div className="ov-export" role="status">
+          <span>
+            Still images eligible for detection export: {preflight.total}. {preflight.annotated} with annotations;{" "}
+            {preflight.negative} confirmed no objects; {preflight.missing} missing labels;{" "}
+            {preflight.unreviewedEmpty} unreviewed empty labels; {preflight.invalid} invalid or conflicting.
+            Video frames and classification are not included in this check.
+          </span>
+          {(preflight.missing > 0 || preflight.unreviewedEmpty > 0) && (
+            <span>Missing or unreviewed empty labels will be skipped. For real negatives, use Label → Confirm No Objects.</span>
+          )}
+          {([
+            ["missing", "Missing labels"],
+            ["unreviewedEmpty", "Unreviewed empty labels"],
+            ["invalid", "Invalid or conflicting labels"],
+          ] as const).map(([status, title]) => {
+            const files = problemsByStatus[status];
+            if (!files.length) return null;
+            const pageSize = 5;
+            const offset = pageSize * problemPages[status];
+            const end = Math.min(offset + pageSize, files.length);
+            return (
+              <div key={status} aria-label={title}>
+                <span aria-live="polite">{title} ({offset + 1}–{end} of {files.length})</span>
+                <ul className="ov-export__warnings">
+                  {files.slice(offset, end).map(({ filename, detail }) => (
+                    <li key={filename} data-explorer-path={workspaceAbsolute(root, `${WORKSPACE_PATHS.media}/${filename}`)}>
+                      {status === "invalid" ? (
+                        <span><strong>{filename}</strong> · {detail}</span>
+                      ) : (
+                        <button type="button" className="ui-btn--ghost ui-btn--sm"
+                          aria-label={`Open ${filename} in Label`} onClick={() => void openBoxLabel(filename)}>
+                          {filename}
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {files.length > pageSize && (
+                  <div className="ov-export__actions">
+                    <button type="button" className="ui-btn--sm" aria-label={`Previous ${title.toLowerCase()} page`}
+                      disabled={offset === 0} onClick={() => setProblemPages(pages => ({ ...pages, [status]: Math.max(0, pages[status] - 1) }))}>
+                      Previous
+                    </button>
+                    <button type="button" className="ui-btn--sm" aria-label={`Next ${title.toLowerCase()} page`}
+                      disabled={end === files.length} onClick={() => setProblemPages(pages => ({ ...pages, [status]: Math.min(Math.ceil(files.length / pageSize) - 1, pages[status] + 1) }))}>
+                      Next
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {preflight.problems.length > 0 && (
+            <button type="button" className="ui-btn--ghost ui-btn--sm" onClick={downloadDetectionProblems}>
+              Download all {preflight.problems.length} problems (JSON)
+            </button>
+          )}
+          {preflight.invalid > 0 && <span>Resolve invalid or conflicting labels before exporting.</span>}
+        </div>
+      )}
+      {preflightError && <div className="ui-error ov-versions__error">{preflightError}</div>}
+      {progress?.detail && <div className="ov-export">{progress.detail}</div>}
+      {receipt?.status === "available" ? (
+        <div className="ov-export" data-explorer-path={receipt.exportRoot} aria-label="Last published workspace export">
+          <span>
+            Last published here: {formatTime(receipt.exportedAt)}.
+            {!result ? ` Last run: ${receipt.detectImages} detection, ${receipt.classifyImages} classification${receipt.detectSkipped ? ` (skipped ${receipt.detectSkipped} detection)` : ""}.` : ""}
+          </span>
+          {!result && <button type="button" className="ui-btn--ghost ui-btn--sm" onClick={() => void openSavedExport()}>
+            Open last export folder
+          </button>}
+        </div>
+      ) : receipt?.status === "unverified" ? (
+        <div className="ov-export">An older export exists, but its completion wasn't recorded. Export again to save a verified receipt.</div>
+      ) : receipt?.status === "unavailable" ? (
+        <div className="ov-export">The saved workspace export is incomplete or unavailable.</div>
+      ) : receipt?.status === "missing" ? (
+        <div className="ov-export">No export is saved in this workspace yet.</div>
+      ) : null}
+      {receiptError && <div className="ui-error ov-versions__error">{receiptError}</div>}
       {result ? (
-        <div className="ov-export">
+        <div className="ov-export" data-explorer-path={result.exportRoot}>
           <span>
             {result.detectImages ?? 0} detect images · {result.clfImages ?? 0} classify images
             {result.videoFrames ? ` (incl. ${result.videoFrames} video frames)` : ""} ·{" "}
@@ -183,7 +348,8 @@ function SnapshotsCard({ root }: { root: string }) {
           <div className="ov-versions__empty">No snapshots yet.</div>
         ) : (
           list.map((snapshot) => (
-            <div key={snapshot.id} className="ov-version">
+            <div key={snapshot.id} className="ov-version"
+              data-explorer-path={workspaceAbsolute(root, `${WORKSPACE_PATHS.versions}/${snapshot.id}`)}>
               <IconLayers size={15} />
               <strong>{snapshot.id}</strong>
               <span className="ov-version__src">
@@ -218,7 +384,7 @@ function SnapshotsCard({ root }: { root: string }) {
   );
 }
 
-export function LibraryPage({ onReady }: Props) {
+export function LibraryPage({ active = true, onReady }: Props) {
   const { workspaceRoot, setActiveTab, setImageWorkspaceTab } = useWorkspace();
   const { imagePoolNewCount } = useImagePoolBadge();
   const { manifest, load } = useWorkspaceClasses(workspaceRoot);
@@ -246,7 +412,7 @@ export function LibraryPage({ onReady }: Props) {
       <div className="ui-page__inner ov-page">
         <header className="ov-hero">
           <h1 className="ov-hero__name">{workspaceDisplayName(workspaceRoot)}</h1>
-          <code className="ov-hero__path">{workspaceRoot}</code>
+          <code className="ov-hero__path" data-explorer-path={workspaceRoot || undefined}>{workspaceRoot}</code>
           <div className="ov-hero__stats">
             <button type="button" className="ov-stat" onClick={() => setActiveTab("classes")}>
               <span className="ov-stat__value">{detectCount ?? "—"}</span>
@@ -293,7 +459,7 @@ export function LibraryPage({ onReady }: Props) {
           ))}
         </section>
 
-        {workspaceRoot ? <ExportCard root={workspaceRoot} /> : null}
+        {workspaceRoot ? <ExportCard key={workspaceRoot} root={workspaceRoot} active={active} /> : null}
         {workspaceRoot ? <SnapshotsCard root={workspaceRoot} /> : null}
       </div>
     </div>

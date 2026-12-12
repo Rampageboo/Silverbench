@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as api from "../../api";
 import { assignVisualState, thumbMediaClasses } from "./metadata";
@@ -97,6 +98,7 @@ function ImagePoolThumbCard({
 
   return (
     <article
+      data-explorer-path={workspaceAbsolute(workspaceRoot, item.imagePath)}
       className={`thumb image-pool-entry${isSelected ? " selected" : ""}${extra ? ` ${extra}` : ""}`}
       title={
         statusParts.length

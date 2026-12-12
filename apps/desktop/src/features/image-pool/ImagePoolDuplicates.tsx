@@ -1,19 +1,8 @@
+import { WORKSPACE_PATHS, workspaceAbsolute } from "../../workspace/layout";
 import { useMemo, useState } from "react";
 import * as api from "../../api";
 import type { DuplicateScan } from "./types";
 import "./imagePool.css";
-
-function naturalCompare(a: string, b: string) {
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-}
-
-function chooseKeeper(filenames: string[], inMetadata: string[] = []) {
-  const metaSet = new Set(inMetadata);
-  const inMeta = filenames.filter((name) => metaSet.has(name));
-  if (inMeta.length === 1) return inMeta[0];
-  if (inMeta.length) return [...inMeta].sort(naturalCompare)[0];
-  return [...filenames].sort((a, b) => a.length - b.length || naturalCompare(a, b))[0];
-}
 
 function formatBytes(bytes: number) {
   const value = Number(bytes) || 0;
@@ -120,11 +109,14 @@ export function ImagePoolDuplicates({
             ) : (
               scan.groups.map((group, groupIndex) => {
                 const filenames = group.filenames || [];
-                const keeper = chooseKeeper(filenames, group.inMetadata || []);
+                const keeper = group.keeper;
                 return (
                   <div key={`group-${groupIndex}`} className="duplicate-photo-group">
                     <div className="duplicate-photo-group-head">
                       <span>Group {groupIndex + 1}</span>
+                      {group.conflict ? (
+                        <strong>Conflicting annotations — automatic cleanup blocked</strong>
+                      ) : null}
                       <span>
                         {group.count} images | {formatBytes(group.size || 0)}
                       </span>
@@ -135,6 +127,7 @@ export function ImagePoolDuplicates({
                         return (
                           <div
                             key={filename}
+                            data-explorer-path={workspaceAbsolute(workspaceRoot, `${WORKSPACE_PATHS.media}/${filename}`)}
                             className={`duplicate-photo-item${isKeeper ? " duplicate-photo-keeper" : ""}`}
                           >
                             <img src={api.imagePoolThumbUrl(workspaceRoot, filename)} alt={filename} />

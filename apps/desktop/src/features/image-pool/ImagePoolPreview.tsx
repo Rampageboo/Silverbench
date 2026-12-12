@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../../api";
 import { isJunkFile, junkLabelForFile } from "./metadata";
@@ -138,6 +139,7 @@ export function ImagePoolPreview({
     const full = new Image();
     full.onload = () => setPreviewSrc(previewUrl);
     full.src = previewUrl;
+    return () => { full.onload = null; };
   }, [open, filename, thumbUrl, previewUrl, resetTransform]);
 
   useEffect(() => {
@@ -320,6 +322,7 @@ export function ImagePoolPreview({
         </button>
         <div
           ref={stageRef}
+          data-explorer-path={workspaceRoot && item ? workspaceAbsolute(workspaceRoot, item.imagePath) : undefined}
           className="react-image-pool-preview-stage image-preview-stage"
         >
           {previewSrc ? (
@@ -356,6 +359,7 @@ export function ImagePoolPreview({
               return (
                 <button
                   key={filmItem.filename}
+                  data-explorer-path={workspaceAbsolute(workspaceRoot, filmItem.imagePath)}
                   type="button"
                   className={`react-image-pool-preview-thumb image-preview-filmstrip-item${filmIndex === index ? " active" : ""}${filmJunk ? " inbox-junk" : ""}`}
                   onClick={() => goToIndex(filmIndex)}

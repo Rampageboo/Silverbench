@@ -136,6 +136,27 @@
     overflow: hidden;
   }
 
+  .mask-browser {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-height: 0;
+  }
+
+  .mask-browser__tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--fs-sm);
+  }
+
+  .mask-browser__tools input {
+    flex: 1;
+    min-width: 110px;
+  }
+
   .mask-folder-grid {
     grid-column: 1 / -1;
     min-height: 0;

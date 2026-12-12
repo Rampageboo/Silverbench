@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { workspaceAbsolute } from "../../workspace/layout";
 import { ensureVideoProxy, videoSourceUrl } from "../video/videoCaptureApi";
 import type { PoseData } from "./mocapApi";
 import { imagePoint, inferredSet } from "./mocapDomain";
@@ -43,6 +44,7 @@ export function MocapStage({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [source, setSource] = useState(video);
+  const [useProxy, setUseProxy] = useState(false);
   const [videoError, setVideoError] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
   // A joint being dragged: only it moves until the engine answers (Studio rule).
@@ -72,8 +74,26 @@ export function MocapStage({
   useEffect(() => {
     ready.current = false;
     setSource(video);
+    setUseProxy(false);
     setVideoError("");
   }, [video]);
+
+  useEffect(() => {
+    if (!useProxy) return;
+    let disposed = false;
+    ready.current = false;
+    setVideoError("Creating a playable preview copy…");
+    ensureVideoProxy(workspaceRoot, video)
+      .then((result) => {
+        if (disposed) return;
+        setSource(result.path);
+        setVideoError("");
+      })
+      .catch((error) => {
+        if (!disposed) setVideoError(`Cannot play this video: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    return () => { disposed = true; };
+  }, [useProxy, workspaceRoot, video]);
 
   useEffect(() => {
     const wrap = wrapRef.current;
@@ -142,6 +162,7 @@ export function MocapStage({
   }, [videoRef, onTime, onPlayingChange]);
 
   const box = contentBox(size, pose);
+  const inferred = useMemo(() => (pose ? inferredSet(pose) : new Set<number>()), [pose]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -171,14 +192,14 @@ export function MocapStage({
       ghost: false,
       colors,
       selectedJoint,
-      inferred: inferredSet(pose),
+      inferred,
       labels: showLabels,
       moved
     });
-  }, [pose, comparison, frame, size, box.x, box.y, box.scale, showLabels, selectedJoint, drag, held]);
+  }, [pose, comparison, frame, size, box.x, box.y, box.scale, showLabels, selectedJoint, drag, held, inferred]);
 
   function pick(event: React.PointerEvent<HTMLCanvasElement>) {
-    if (!pose) return;
+    if (event.button !== 0 || !pose) return;
     const joint = jointAt(event);
     onSelectJoint(joint);
     if (editMode && joint !== null && onDragJoint) {
@@ -219,19 +240,8 @@ export function MocapStage({
     return best;
   }
 
-  async function switchToProxy() {
-    setVideoError("Creating a playable preview copy…");
-    try {
-      const result = await ensureVideoProxy(workspaceRoot, video);
-      setSource(result.path);
-      setVideoError("");
-    } catch (error) {
-      setVideoError(`Cannot play this video: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
   return (
-    <div className="mc-stage" ref={wrapRef}>
+    <div className="mc-stage" ref={wrapRef} data-explorer-path={video ? workspaceAbsolute(workspaceRoot, video) : undefined}>
       <video
         ref={videoRef}
         className="mc-stage__video"
@@ -245,7 +255,7 @@ export function MocapStage({
           ready.current = true;
         }}
         onError={() =>
-          source === video ? void switchToProxy() : setVideoError("The preview copy cannot be played either")
+          source === video ? setUseProxy(true) : setVideoError("The preview copy cannot be played either")
         }
       />
       <canvas

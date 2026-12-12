@@ -6,6 +6,7 @@ type ToastItem = {
   id: number;
   message: string;
   variant: ToastVariant;
+  explorerPath?: string;
 };
 
 const TOAST_DURATION_MS = 3000;
@@ -37,13 +38,13 @@ export function ToastProvider({ children }: ToastProviderProps) {
   }, []);
 
   const showToast = useCallback(
-    (message: string, options?: { variant?: ToastVariant }) => {
+    (message: string, options?: { variant?: ToastVariant; explorerPath?: string }) => {
       const trimmed = message.trim();
       if (!trimmed) return;
       const id = nextIdRef.current + 1;
       nextIdRef.current = id;
       const variant = options?.variant ?? "info";
-      setToasts((current) => [...current, { id, message: trimmed, variant }]);
+      setToasts((current) => [...current, { id, message: trimmed, variant, explorerPath: options?.explorerPath }]);
       const timer = window.setTimeout(() => dismissToast(id), TOAST_DURATION_MS);
       timersRef.current.set(id, timer);
     },
@@ -56,7 +57,7 @@ export function ToastProvider({ children }: ToastProviderProps) {
       <div className="app-toast-stack" aria-live="polite" aria-relevant="additions">
         {toasts.map((toast) => (
           <div key={toast.id} className={`app-toast app-toast--${toast.variant}`} role="status">
-            <span className="app-toast__message">{toast.message}</span>
+            <span className="app-toast__message" data-explorer-path={toast.explorerPath}>{toast.message}</span>
             <button type="button" className="app-toast__close" aria-label="Dismiss" onClick={() => dismissToast(toast.id)}>
               ×
             </button>

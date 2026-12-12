@@ -158,6 +158,10 @@ export const IconSearch = make(
 );
 
 export const IconChevronDown = make("ChevronDown", <path d="M6 9l6 6 6-6" />);
+export const IconExpand = make("Expand", <path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4" />);
+export const IconCube = make("Cube",
+  <path d="m12 2 9 5v10l-9 5-9-5V7l9-5ZM3 7l9 5 9-5M12 12v10" />
+);
 export const IconChevronRight = make("ChevronRight", <path d="M9 6l6 6-6 6" />);
 export const IconFolder = make(
   "Folder",

@@ -5,8 +5,20 @@ import { LogPanel } from "../../components/workbench/LogPanel";
 import { useRunWithConfirm } from "../../components/workbench/useRunWithConfirm";
 import { useToast } from "../../components/useToast";
 import { useDebouncedValue } from "../../hooks/useDebouncedValue";
-import { usePollingJob } from "../../hooks/usePollingJob";
 import { errMessage } from "../../lib/errors";
+import { workspaceAbsolute } from "../../workspace/layout";
+import {
+  IconAlert,
+  IconBox,
+  IconCheck,
+  IconChevronRight,
+  IconClose,
+  IconDownload,
+  IconFolder,
+  IconFolderPlus,
+  IconPlus,
+  IconVideo
+} from "../../ui/icons";
 import {
   cancelCaptureJob,
   chooseVideoFiles,
@@ -33,8 +45,8 @@ import {
   type VideoSegmentManifest,
   type VideoSegment as ManifestSegment
 } from "./videoSegmentApi";
-import { createVideoSegment } from "./videoSegmentDomain";
-import { commitNumberDraft, updateVideoCaptureSegment } from "./videoCaptureDomain";
+import { createVideoSegment, videoSegmentManifestPath } from "./videoSegmentDomain";
+import { captureSegmentsFromManifest, commitNumberDraft, updateVideoCaptureSegment } from "./videoCaptureDomain";
 import "./video.css";
 
 type Props = {
@@ -46,7 +58,11 @@ type ImageFormat = "jpg" | "png";
 type PageTab = "segments" | "export";
 type VideoMode = "quick" | "workspace";
 
-const PREVIEW_DEBOUNCE_MS = 200;
+const PREVIEW_DEBOUNCE_MS = 160;
+const PREVIEW_MAX_EDGE = 1280;
+const EMPTY_VIDEOS: VideoItem[] = [];
+
+type PreviewFrame = { path: string; time: number; data: string; error: string };
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -58,12 +74,12 @@ function clamp(value: number, min: number, max: number) {
 }
 
 function formatClock(seconds: number) {
-  const value = Math.max(0, Number(seconds) || 0);
-  const whole = Math.floor(value);
+  const milliseconds = secondsToMs(Number.isFinite(seconds) ? Math.max(0, seconds) : 0);
+  const whole = Math.floor(milliseconds / 1000);
   const h = Math.floor(whole / 3600);
   const m = Math.floor((whole % 3600) / 60);
   const s = whole % 60;
-  const ms = Math.round((value - whole) * 1000);
+  const ms = milliseconds % 1000;
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
 }
 
@@ -73,15 +89,6 @@ function msToSeconds(ms: number) {
 
 function secondsToMs(seconds: number) {
   return Math.round(seconds * 1000);
-}
-
-function fileStem(name: string) {
-  return (
-    (name || "video")
-      .replace(/\.[^.]+$/, "")
-      .replace(/[^a-zA-Z0-9_-]+/g, "_")
-      .slice(0, 80) || "video"
-  );
 }
 
 function defaultCaptureSegments(duration: number): CaptureSegment[] {
@@ -110,44 +117,13 @@ function mergeVideoItems(existing: VideoItem[], incoming: VideoItem[]) {
 function frameCount(segments: CaptureSegment[]) {
   return segments.reduce((sum, segment) => {
     if (segment.interval <= 0 || segment.end < segment.start) return sum;
-    return sum + Math.floor((segment.end - segment.start) / segment.interval) + 1;
+    return sum + Math.floor((segment.end - segment.start + 0.001) / segment.interval + 1e-9) + 1;
   }, 0);
 }
 
 function durationLabel(seg: ManifestSegment) {
   const dur = Math.max(0, seg.endMs - seg.startMs);
   return formatClock(dur / 1000);
-}
-
-type VideoModeSwitchProps = {
-  mode: VideoMode;
-  disabled: boolean;
-  onChange: (mode: VideoMode) => void;
-};
-
-function VideoModeSwitch({ mode, disabled, onChange }: VideoModeSwitchProps) {
-  return (
-    <div className="video-mode-panel">
-      <div className="video-mode-switch" role="group" aria-label="Video export mode">
-        <button
-          type="button"
-          className={mode === "quick" ? "primary" : undefined}
-          onClick={() => onChange("quick")}
-          disabled={disabled}
-        >
-          Quick Export
-        </button>
-        <button
-          type="button"
-          className={mode === "workspace" ? "primary" : undefined}
-          onClick={() => onChange("workspace")}
-          disabled={disabled}
-        >
-          Workspace Project
-        </button>
-      </div>
-    </div>
-  );
 }
 
 type CommittedNumberInputProps = {
@@ -157,9 +133,10 @@ type CommittedNumberInputProps = {
   step: number;
   disabled: boolean;
   onCommit: (value: number) => void;
+  label?: string;
 };
 
-function CommittedNumberInput({ value, min, max, step, disabled, onCommit }: CommittedNumberInputProps) {
+function CommittedNumberInput({ value, min, max, step, disabled, onCommit, label }: CommittedNumberInputProps) {
   const [draft, setDraft] = useState(String(value));
   const [editing, setEditing] = useState(false);
 
@@ -177,6 +154,7 @@ function CommittedNumberInput({ value, min, max, step, disabled, onCommit }: Com
   return (
     <input
       type="number"
+      aria-label={label}
       step={step}
       min={min}
       max={max}
@@ -196,15 +174,34 @@ function CommittedNumberInput({ value, min, max, step, disabled, onCommit }: Com
 // Segments tab
 // ---------------------------------------------------------------------------
 
+type CapturePreviewProps = {
+  sourcePath?: string;
+  frame: PreviewFrame | null;
+  pending: boolean;
+  onRetry: () => void;
+};
+
+function CapturePreview({ sourcePath, frame, pending, onRetry }: CapturePreviewProps) {
+  return (
+    <div className="video-stage" aria-busy={pending} data-explorer-path={sourcePath}>
+      {frame?.data ? <img alt="Video frame preview" src={`data:image/jpeg;base64,${frame.data}`} /> : null}
+      {pending && !frame?.data ? <div className="empty" role="status">Loading preview…</div> : null}
+      {!pending && !frame?.data ? (
+        <div className="empty" role="status">
+          {frame?.error || "No preview."}
+          {frame?.error ? <button type="button" onClick={onRetry}>Retry preview</button> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 type SegmentsTabProps = {
   current: VideoItem | null;
   scrubTime: number;
   setScrubTime: (t: number) => void;
-  isScrubbing: boolean;
   setIsScrubbing: (v: boolean) => void;
-  pending: boolean;
-  previewBase64: string;
-  format: ImageFormat;
+  preview: CapturePreviewProps;
   manifest: VideoSegmentManifest | null;
   saving: boolean;
   onAddSegment: () => void;
@@ -213,7 +210,6 @@ type SegmentsTabProps = {
     patch: Partial<Pick<ManifestSegment, "startMs" | "endMs" | "label" | "enabled">>
   ) => void;
   onRemoveSegment: (id: string) => void;
-  onSave: () => void;
   onSetCurrentTime: (seconds: number) => void;
 };
 
@@ -221,22 +217,17 @@ function SegmentsTab({
   current,
   scrubTime,
   setScrubTime,
-  isScrubbing,
   setIsScrubbing,
-  pending,
-  previewBase64,
-  format,
+  preview,
   manifest,
   saving,
   onAddSegment,
   onUpdateSegment,
   onRemoveSegment,
-  onSave,
   onSetCurrentTime
 }: SegmentsTabProps) {
   const duration = current?.duration ?? 0;
   const segments = manifest?.segments ?? [];
-
   function endScrubbing() {
     setIsScrubbing(false);
   }
@@ -244,17 +235,7 @@ function SegmentsTab({
   return (
     <div className="panel-body video-panel">
       {/* Preview stage */}
-      <div className="video-stage" id="videoDropZone">
-        {previewBase64 ? (
-          <img
-            id="backendFramePreview"
-            alt="Video frame preview"
-            src={`data:image/${format === "png" ? "png" : "jpeg"};base64,${previewBase64}`}
-          />
-        ) : (
-          <div className="empty">{pending ? "Loading preview..." : "No preview."}</div>
-        )}
-      </div>
+      <CapturePreview {...preview} />
 
       {/* Scrubber */}
       <input
@@ -267,9 +248,11 @@ function SegmentsTab({
         onChange={(event) => setScrubTime(Number(event.target.value))}
         onPointerDown={() => setIsScrubbing(true)}
         onPointerUp={endScrubbing}
+        onPointerCancel={endScrubbing}
         onPointerLeave={endScrubbing}
         disabled={!current}
         aria-label="Video progress"
+        data-explorer-path={preview.sourcePath}
       />
       <div className="video-time">
         {formatClock(scrubTime)} / {formatClock(duration)}
@@ -281,11 +264,8 @@ function SegmentsTab({
           <div className="group-title" style={{ margin: 0 }}>
             Segments
           </div>
-          <button type="button" onClick={onAddSegment} disabled={!current || saving}>
+          <button type="button" onClick={onAddSegment} disabled={!manifest || saving}>
             Add at Playhead
-          </button>
-          <button type="button" className="primary" onClick={onSave} disabled={!manifest || saving}>
-            {saving ? "Saving..." : "Save Segments"}
           </button>
         </div>
 
@@ -395,83 +375,29 @@ function SegmentsTab({
 // Export Frames tab
 // ---------------------------------------------------------------------------
 
-type ExportTabProps = {
-  mode: VideoMode;
-  onModeChange: (mode: VideoMode) => void;
+type ExportStageProps = {
   current: VideoItem | null;
   scrubTime: number;
-  setScrubTime: (t: number) => void;
-  isScrubbing: boolean;
-  setIsScrubbing: (v: boolean) => void;
-  pending: boolean;
-  previewBase64: string;
-  format: ImageFormat;
-  setFormat: (f: ImageFormat) => void;
-  deduplicateSimilar: boolean;
-  setDeduplicateSimilar: (value: boolean) => void;
-  similarityPercent: number;
-  setSimilarityPercent: (value: number) => void;
-  videos: VideoItem[];
-  currentIndex: number;
-  outputRoot: string;
-  prefix: string;
-  setPrefix: (p: string) => void;
-  running: boolean;
-  job: CaptureJob | null;
-  totalFrames: number;
-  currentFrames: number;
-  status: string;
-  log: string;
-  onAddVideos: () => void;
-  onRemoveVideo: (index: number) => void;
-  onSelectVideo: (index: number) => void;
+  setScrubTime: (value: number) => void;
+  setIsScrubbing: (value: boolean) => void;
+  preview: CapturePreviewProps;
+  busy: boolean;
+  readySegmentCount: number;
+  onUseWorkspaceSegments: () => void;
   onUpdateCaptureSegment: (segmentIndex: number, patch: Partial<CaptureSegment>) => void;
-  onChooseOutput: () => void;
-  onOpenOutput: () => void;
-  onCaptureFrame: () => void;
-  onExportVideos: (scope: "current" | "all") => void;
-  onCancelJob: () => void;
-  onOpenWorkspace: () => void;
 };
 
-function ExportTab({
-  mode,
-  onModeChange,
+function ExportStage({
   current,
   scrubTime,
   setScrubTime,
-  isScrubbing,
   setIsScrubbing,
-  pending,
-  previewBase64,
-  format,
-  setFormat,
-  deduplicateSimilar,
-  setDeduplicateSimilar,
-  similarityPercent,
-  setSimilarityPercent,
-  videos,
-  currentIndex,
-  outputRoot,
-  prefix,
-  setPrefix,
-  running,
-  job,
-  totalFrames,
-  currentFrames,
-  status,
-  log,
-  onAddVideos,
-  onRemoveVideo,
-  onSelectVideo,
-  onUpdateCaptureSegment,
-  onChooseOutput,
-  onOpenOutput,
-  onCaptureFrame,
-  onExportVideos,
-  onCancelJob,
-  onOpenWorkspace
-}: ExportTabProps) {
+  preview,
+  busy,
+  readySegmentCount,
+  onUseWorkspaceSegments,
+  onUpdateCaptureSegment
+}: ExportStageProps) {
   const duration = current?.duration ?? 0;
 
   function endScrubbing() {
@@ -487,241 +413,152 @@ function ExportTab({
     : "Segments: none";
 
   return (
-    <>
-      {/* Left: video stage */}
-      <section className="panel">
-        <div className="panel-header">
-          <span>Video</span>
-          <span className="status">
-            {current ? `${current.width}x${current.height} | ${formatClock(duration)}` : "No video loaded"}
-          </span>
-        </div>
-        <div className="panel-body video-panel">
-          <div className="video-stage" id="videoDropZoneExport">
-            {previewBase64 ? (
-              <img
-                id="backendFramePreviewExport"
-                alt="Video frame preview"
-                src={`data:image/${format === "png" ? "png" : "jpeg"};base64,${previewBase64}`}
-              />
-            ) : (
-              <div className="empty">{pending ? "Loading preview..." : "No preview."}</div>
-            )}
-          </div>
-          <input
-            className="video-scrubber"
-            type="range"
-            min="0"
-            max={duration}
-            step="0.001"
-            value={scrubTime}
-            onChange={(event) => setScrubTime(Number(event.target.value))}
-            onPointerDown={() => setIsScrubbing(true)}
-            onPointerUp={endScrubbing}
-            onPointerLeave={endScrubbing}
-            disabled={!current}
-            aria-label="Video progress"
-          />
-          <div className="segment-box">
-            <div className="row">
-              <div className="group-title" style={{ margin: 0 }}>
-                Export Segments
-              </div>
-            </div>
-            <div className="segment-summary">{segmentSummary}</div>
-            {current?.segments.map((segment, index) => (
-              <div className="train-grid" key={index} style={{ marginTop: 8 }}>
-                <label>
-                  Start
-                  <CommittedNumberInput
-                    step={0.001}
-                    min={0}
-                    max={duration}
-                    value={segment.start}
-                    disabled={running}
-                    onCommit={(value) => onUpdateCaptureSegment(index, { start: value })}
-                  />
-                </label>
-                <label>
-                  End
-                  <CommittedNumberInput
-                    step={0.001}
-                    min={0}
-                    max={duration}
-                    value={segment.end}
-                    disabled={running}
-                    onCommit={(value) => onUpdateCaptureSegment(index, { end: value })}
-                  />
-                </label>
-                <label>
-                  Interval (s)
-                  <CommittedNumberInput
-                    step={0.001}
-                    min={0.001}
-                    value={segment.interval}
-                    disabled={running}
-                    onCommit={(value) => onUpdateCaptureSegment(index, { interval: value })}
-                  />
-                </label>
-                <div className="row" style={{ alignItems: "end" }}>
-                  <span className="hint" style={{ margin: 0 }}>
-                    {frameCount([segment])} frames
-                  </span>
-                </div>
-              </div>
-            ))}
+    <div className="panel-body video-panel">
+      <CapturePreview {...preview} />
+      <input
+        className="video-scrubber"
+        type="range"
+        min="0"
+        max={duration}
+        step="0.001"
+        value={scrubTime}
+        onChange={(event) => setScrubTime(Number(event.target.value))}
+        onPointerDown={() => setIsScrubbing(true)}
+        onPointerUp={endScrubbing}
+        onPointerCancel={endScrubbing}
+        onPointerLeave={endScrubbing}
+        disabled={!current}
+        aria-label="Video progress"
+        data-explorer-path={preview.sourcePath}
+      />
+      {current ? <p className="video-playhead">{formatClock(scrubTime)} / {formatClock(duration)}</p> : null}
+      <div className="segment-box">
+        <div className="row">
+          <div className="group-title" style={{ margin: 0 }}>
+            Export Segments
           </div>
         </div>
-      </section>
-
-      {/* Right: controls */}
-      <aside className="panel">
-        <div className="panel-header">
-          <span>Export Frames</span>
-          <span className="status">{videos.length} videos</span>
-        </div>
-        <div className="panel-body video-control-stack">
-          <VideoModeSwitch mode={mode} disabled={running} onChange={onModeChange} />
-          <div className="row workspace-toolbar">
-            {mode === "workspace" ? (
-              <button type="button" onClick={onOpenWorkspace} disabled={running}>
-                Open Workspace
-              </button>
-            ) : null}
-            <button className="primary" type="button" onClick={onAddVideos} disabled={running}>
-              Add Video
-            </button>
-            <button type="button" onClick={onChooseOutput} disabled={running}>
-              Output Folder
-            </button>
-          </div>
-          {outputRoot ? (
-            <div className="video-output-path">
-              <span>{outputRoot}</span>
-              <button type="button" onClick={onOpenOutput} disabled={running}>
-                Open
-              </button>
-            </div>
-          ) : (
-            <div className="hint video-output-required">Choose an output folder to enable export.</div>
-          )}
-          <div className="video-list">
-            {videos.length ? (
-              videos.map((video, index) => (
-                <div className={`video-list-item${index === currentIndex ? " active" : ""}`} key={video.path}>
-                  <button
-                    type="button"
-                    className="video-list-select"
-                    onClick={() => onSelectVideo(index)}
-                    disabled={running}
-                  >
-                    {video.name}
-                  </button>
-                  <button
-                    type="button"
-                    className="video-list-remove"
-                    onClick={() => onRemoveVideo(index)}
-                    disabled={running}
-                    aria-label={`Remove ${video.name}`}
-                  >
-                    Remove
-                  </button>
-                </div>
-              ))
-            ) : (
-              <div className="empty">Add one or more videos to begin.</div>
-            )}
-          </div>
-          <div className="video-time">
-            {formatClock(scrubTime)} / {formatClock(duration)}
-          </div>
-          <div className="video-time">
-            Estimated frames: {currentFrames} current / {totalFrames} all
-          </div>
-          <button
-            className="primary"
-            type="button"
-            onClick={onCaptureFrame}
-            disabled={!current || !outputRoot || running}
-          >
-            Capture Current Frame
+        {readySegmentCount > 0 ? (
+          <button type="button" onClick={onUseWorkspaceSegments} disabled={busy}>
+            Use enabled workspace segments ({readySegmentCount})
           </button>
-          <div className="video-inline-grid">
+        ) : null}
+        <div className="segment-summary">{segmentSummary}</div>
+        {current?.segments.map((segment, index) => (
+          <div className="train-grid" key={index} style={{ marginTop: 8 }}>
             <label>
-              Filename prefix
-              <input
-                value={prefix}
-                onChange={(event) => setPrefix(event.target.value)}
-                disabled={running}
-                placeholder="video name"
-              />
-            </label>
-            <label>
-              Format
-              <select
-                value={format}
-                onChange={(event) => setFormat(event.target.value as ImageFormat)}
-                disabled={running}
-              >
-                <option value="jpg">JPG</option>
-                <option value="png">PNG</option>
-              </select>
-            </label>
-          </div>
-          <div className="video-inline-grid">
-            <label className="video-dedup-toggle">
-              <span>
-                <input
-                  type="checkbox"
-                  checked={deduplicateSimilar}
-                  onChange={(event) => setDeduplicateSimilar(event.target.checked)}
-                  disabled={running}
-                />{" "}
-                Remove similar frames
-              </span>
-            </label>
-            <label>
-              Similarity threshold (%)
+              Start
               <CommittedNumberInput
-                min={80}
-                max={100}
-                step={0.5}
-                value={similarityPercent}
-                disabled={running || !deduplicateSimilar}
-                onCommit={setSimilarityPercent}
+                step={0.001}
+                min={0}
+                max={duration}
+                value={segment.start}
+                disabled={busy}
+                onCommit={(value) => onUpdateCaptureSegment(index, { start: value })}
               />
             </label>
+            <label>
+              End
+              <CommittedNumberInput
+                step={0.001}
+                min={0}
+                max={duration}
+                value={segment.end}
+                disabled={busy}
+                onCommit={(value) => onUpdateCaptureSegment(index, { end: value })}
+              />
+            </label>
+            <label>
+              Interval (s)
+              <CommittedNumberInput
+                step={0.001}
+                min={0.001}
+                value={segment.interval}
+                disabled={busy}
+                onCommit={(value) => onUpdateCaptureSegment(index, { interval: value })}
+              />
+            </label>
+            <div className="row" style={{ alignItems: "end" }}>
+              <span className="hint" style={{ margin: 0 }}>
+                {frameCount([segment])} frames
+              </span>
+            </div>
           </div>
-          <div className="row">
-            <button
-              type="button"
-              onClick={() => onExportVideos("current")}
-              disabled={!current || !outputRoot || running}
-            >
-              Capture Segments
-            </button>
-            <button
-              type="button"
-              onClick={() => onExportVideos("all")}
-              disabled={!videos.length || !outputRoot || running}
-            >
-              Export All Videos
-            </button>
-            <button type="button" onClick={onCancelJob} disabled={!running}>
-              Stop
-            </button>
-          </div>
-          <JobStatusPanel
-            visible={running || !!job}
-            running={running}
-            done={job?.processed ?? job?.saved ?? 0}
-            total={job?.total || totalFrames || 1}
-            detail={status}
-          />
-          <LogPanel>{log}</LogPanel>
-        </div>
-      </aside>
-    </>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+type VideoSourceListProps = {
+  workspaceRoot: string;
+  mode: VideoMode;
+  busy: boolean;
+  videos: VideoItem[];
+  currentIndex: number;
+  onModeChange: (mode: VideoMode) => void;
+  onAdd: () => void;
+  onChooseWorkspace: () => void;
+  onSelect: (index: number) => void;
+  onRemove: (index: number) => void;
+};
+
+function VideoSourceList({
+  workspaceRoot, mode, busy, videos, currentIndex, onModeChange, onAdd, onChooseWorkspace, onSelect, onRemove
+}: VideoSourceListProps) {
+  return (
+    <section className="video-inspector__section" aria-labelledby="video-source-heading">
+      <div className="video-inspector__heading">
+        <h2 id="video-source-heading">视频来源</h2>
+        <button type="button" className="ui-btn--ghost video-inspector__action" onClick={onAdd} disabled={busy}>
+          <IconPlus /> 添加视频
+        </button>
+      </div>
+      <div className="video-inspector__choice" role="group" aria-label="视频来源模式">
+        <button type="button" aria-pressed={mode === "quick"} disabled={busy} onClick={() => onModeChange("quick")}>
+          快速导出
+        </button>
+        <button type="button" aria-pressed={mode === "workspace"} disabled={busy} onClick={() => onModeChange("workspace")}>
+          工作区
+        </button>
+      </div>
+      {mode === "workspace" ? (
+        <button type="button" className="video-inspector__action" onClick={onChooseWorkspace} disabled={busy}>
+          <IconFolderPlus /> 打开工作区
+        </button>
+      ) : null}
+      {videos.length ? (
+        <ul className="video-inspector__sources">
+          {videos.map((video, index) => (
+            <li key={video.path} data-explorer-path={workspaceAbsolute(workspaceRoot, video.path)}>
+              <button
+                type="button"
+                className="video-inspector__source"
+                aria-pressed={currentIndex === index}
+                title={video.path}
+                disabled={busy}
+                onClick={() => onSelect(index)}
+              >
+                <IconVideo />
+                <span className="video-inspector__ellipsis">{video.name}</span>
+                <span className="video-inspector__duration">{formatClock(video.duration)}</span>
+              </button>
+              <button
+                type="button"
+                className="ui-btn--ghost ui-btn--icon video-inspector__remove"
+                aria-label={`移除 ${video.name}`}
+                onClick={() => onRemove(index)}
+                disabled={busy}
+              >
+                <IconClose size={14} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="video-inspector__hint">暂无视频</p>
+      )}
+    </section>
   );
 }
 
@@ -743,33 +580,44 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
   const [quickOutputRoot, setQuickOutputRoot] = useState("");
   const [workspaceOutputRoot, setWorkspaceOutputRoot] = useState("");
   const workspaceOutputOwnerRef = useRef("");
-  const loadedWorkspaceRootRef = useRef("");
-  const videos = mode === "quick" ? quickVideos : workspaceVideos;
+  const workspaceRootRef = useRef(workspaceRoot);
+  workspaceRootRef.current = workspaceRoot;
+  const [workspaceVideoOwner, setWorkspaceVideoOwner] = useState("");
+  const videos = mode === "quick" ? quickVideos : workspaceVideoOwner === workspaceRoot ? workspaceVideos : EMPTY_VIDEOS;
   const setVideos = mode === "quick" ? setQuickVideos : setWorkspaceVideos;
   const currentIndex = mode === "quick" ? quickCurrentIndex : workspaceCurrentIndex;
   const setCurrentIndex = mode === "quick" ? setQuickCurrentIndex : setWorkspaceCurrentIndex;
-  const outputRoot = mode === "quick" ? quickOutputRoot : workspaceOutputRoot;
+  const outputRoot = mode === "quick" ? quickOutputRoot : workspaceOutputOwnerRef.current === workspaceRoot ? workspaceOutputRoot : "";
   const setOutputRoot = mode === "quick" ? setQuickOutputRoot : setWorkspaceOutputRoot;
 
   // Preview state
   const [scrubTime, setScrubTime] = useState(0);
   const [isScrubbing, setIsScrubbing] = useState(false);
-  const [previewBase64, setPreviewBase64] = useState("");
-  const [pending, setPending] = useState(false);
+  const [previewFrame, setPreviewFrame] = useState<PreviewFrame | null>(null);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
   const [format, setFormat] = useState<ImageFormat>("png");
   const [deduplicateSimilar, setDeduplicateSimilar] = useState(true);
   const [similarityPercent, setSimilarityPercent] = useState(98);
-  const previewRequestIdRef = useRef(0);
-
   // Export state
-  const [prefix, setPrefix] = useState("");
-  const [status, setStatus] = useState("Add a video to begin.");
-  const [log, setLog] = useState("Ready.");
+  const [quickPrefix, setQuickPrefix] = useState("");
+  const [workspacePrefix, setWorkspacePrefix] = useState("");
+  const prefix = mode === "quick" ? quickPrefix : workspacePrefix;
+  const setPrefix = mode === "quick" ? setQuickPrefix : setWorkspacePrefix;
+  const [status, setStatus] = useState("请先添加视频。");
+  const [log, setLog] = useState("就绪。");
+  const [logPath, setLogPath] = useState<string>();
+  const jobOutputPathRef = useRef<string>();
   const [job, setJob] = useState<CaptureJob | null>(null);
+  const [captureAction, setCaptureAction] = useState<"frame" | "export" | null>(null);
+  const captureActionRef = useRef(false);
+  const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false);
 
   // Segments tab state
-  const [manifest, setManifest] = useState<VideoSegmentManifest | null>(null);
+  const [loadedManifest, setLoadedManifest] = useState<VideoSegmentManifest | null>(null);
+  const [manifestOwner, setManifestOwner] = useState("");
   const [saving, setSaving] = useState(false);
+  const [savedSegmentPath, setSavedSegmentPath] = useState<string>();
 
   // Page tab
   const [pageTab, setPageTab] = useState<PageTab>("export");
@@ -780,8 +628,23 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
     (err: unknown) => showToast(errMessage(err), { variant: "error" }),
     [showToast]
   );
-  const current = currentIndex >= 0 ? videos[currentIndex] : null;
+  const current = currentIndex >= 0 ? videos[currentIndex] ?? null : null;
+  const manifest = mode === "workspace" && workspaceRoot === manifestOwner && loadedManifest?.videoPath === current?.path
+    ? loadedManifest
+    : null;
+  const segmentPath = manifest ? workspaceAbsolute(workspaceRoot, videoSegmentManifestPath(manifest.videoPath)) : undefined;
   const running = job?.status === "running";
+  const busy = running || captureAction !== null;
+  const currentPreview = active && previewFrame?.path === current?.path ? previewFrame : null;
+  const preview: CapturePreviewProps = {
+    sourcePath: current?.path ? workspaceAbsolute(workspaceRoot, current.path) : undefined,
+    frame: currentPreview?.error && currentPreview.time !== scrubTime ? null : currentPreview,
+    pending: Boolean(active && current && currentPreview?.time !== scrubTime),
+    onRetry: () => {
+      setPreviewFrame(null);
+      setPreviewAttempt((attempt) => attempt + 1);
+    }
+  };
   const totalFrames = useMemo(() => videos.reduce((sum, v) => sum + frameCount(v.segments), 0), [videos]);
   const currentFrames = useMemo(() => frameCount(current?.segments ?? []), [current]);
 
@@ -797,13 +660,15 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
         const workspaceVideos = (await listWorkspaceVideos(root))
           .filter((item) => item.ok !== false && item.path)
           .map(normalizeVideo);
+        if (workspaceRootRef.current.trim() !== root) return [];
+        setWorkspaceVideoOwner(workspaceRoot);
         setWorkspaceVideos((items) =>
           options.replace ? workspaceVideos : mergeVideoItems(items, workspaceVideos)
         );
         setWorkspaceCurrentIndex((index) => {
           if (options.replace) {
             if (!workspaceVideos.length) return -1;
-            return index >= 0 ? Math.min(index, workspaceVideos.length - 1) : 0;
+            return 0;
           }
           return index >= 0 ? index : workspaceVideos.length ? 0 : -1;
         });
@@ -815,13 +680,6 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
     },
     [showError, workspaceRoot]
   );
-
-  // Deactivate preview when tab is not active
-  useEffect(() => {
-    if (active) return;
-    setPreviewBase64("");
-    setPending(false);
-  }, [active]);
 
   // Load workspace info on mount / workspace change
   useEffect(() => {
@@ -838,15 +696,19 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
       try {
         const info = await loadVideoWorkspace(workspaceRoot);
         if (cancelled) return;
-        const workspaceChanged = loadedWorkspaceRootRef.current !== workspaceRoot;
-        loadedWorkspaceRootRef.current = workspaceRoot;
+        const workspaceChanged = workspaceOutputOwnerRef.current !== workspaceRoot;
+        if (workspaceChanged) {
+          setScrubTime(0);
+          setWorkspaceVideoOwner(workspaceRoot);
+          setWorkspaceVideos([]);
+          setWorkspaceCurrentIndex(-1);
+        }
         if (workspaceOutputOwnerRef.current !== workspaceRoot) {
           workspaceOutputOwnerRef.current = workspaceRoot;
           setWorkspaceOutputRoot(info.imagePool || "");
         }
         const loaded = await loadWorkspaceVideos({ replace: workspaceChanged, silent: true });
         if (cancelled) return;
-        if (workspaceChanged) setPrefix(loaded[0] ? fileStem(loaded[0].name) : "");
         setStatus(`Workspace: ${info.name || info.root} · ${loaded.length} video(s)`);
       } catch (err) {
         if (!cancelled) showError(err);
@@ -874,14 +736,16 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
   // Load segment manifest when the selected video changes
   useEffect(() => {
     if (mode !== "workspace" || !current?.path || !workspaceRoot.trim()) {
-      setManifest(null);
+      setLoadedManifest(null);
       return;
     }
     let cancelled = false;
     const durationMs = secondsToMs(current.duration);
     loadVideoSegmentManifest(workspaceRoot, current.path, durationMs)
       .then((m) => {
-        if (!cancelled) setManifest(m);
+        if (cancelled) return;
+        setLoadedManifest(m);
+        setManifestOwner(workspaceRoot);
       })
       .catch((err) => {
         if (!cancelled) showError(err);
@@ -891,76 +755,78 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
     };
   }, [mode, current?.path, current?.duration, workspaceRoot, showError]);
 
-  // Fetch frame preview
   useEffect(() => {
-    if (!active || !current?.path) {
-      setPreviewBase64("");
-      return;
-    }
-    const requestId = ++previewRequestIdRef.current;
-    let cancelled = false;
-    setPending(true);
-    getVideoFrameBase64(current.path, debouncedScrubTime, format)
+    const path = current?.path;
+    if (!active || !path || debouncedScrubTime !== scrubTime) return;
+    let disposed = false;
+    getVideoFrameBase64(path, scrubTime, "jpg", PREVIEW_MAX_EDGE)
       .then((data) => {
-        if (!cancelled && requestId === previewRequestIdRef.current) setPreviewBase64(data || "");
+        if (!disposed) setPreviewFrame({ path, time: scrubTime, data, error: data ? "" : "Frame unavailable." });
       })
-      .catch((err) => {
-        if (!cancelled && requestId === previewRequestIdRef.current) showError(err);
-      })
-      .finally(() => {
-        if (!cancelled && requestId === previewRequestIdRef.current) setPending(false);
+      .catch((error) => {
+        if (!disposed) setPreviewFrame({ path, time: scrubTime, data: "", error: errMessage(error) });
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [active, current?.path, debouncedScrubTime, format, showError]);
+    return () => { disposed = true; };
+  }, [active, current?.path, debouncedScrubTime, scrubTime, previewAttempt]);
 
-  const updateCaptureJobState = useCallback(
-    (next: CaptureJob) => {
-      setJob(next);
-      const processed = next.processed ?? next.saved ?? 0;
-      const summary = next.skipped ? `, saved ${next.saved || 0}, skipped ${next.skipped}` : "";
-      setStatus(`${next.status}: ${processed}/${next.total || totalFrames}${summary}`);
-      setLog(JSON.stringify(next, null, 2));
-    },
-    [totalFrames]
-  );
+  const updateCaptureJobState = useCallback((next: CaptureJob) => {
+    setJob(next);
+    const processed = next.processed ?? next.saved ?? 0;
+    const errors = next.errors ?? [];
+    const result = next.status === "done" ? (errors.length ? "导出完成，部分帧出错" : "导出完成") :
+      next.status === "cancelled" ? "已停止" : next.status === "error" ? "导出失败" : "正在导出";
+    const counts = `已保存 ${next.saved ?? 0} 帧 · 已跳过 ${next.skipped ?? 0} 帧`;
+    const detail = next.status === "running" && stoppingRef.current ? "正在停止…" : next.detail;
+    setStatus(`${result} · ${counts}${errors.length ? ` · ${errors.length} 处错误` : ""}`);
+    setLog([`已处理 ${processed} / ${next.total || processed} 帧。`, detail,
+      ...errors.slice(0, 20), errors.length > 20 ? `另有 ${errors.length - 20} 处错误。` : ""].filter(Boolean).join("\n"));
+    if (next.status === "running") return;
+    stoppingRef.current = false;
+    setStopping(false);
+    showToast(`${result}。 ${counts}。`, {
+      variant: errors.length || next.status === "error" ? "error" : next.status === "cancelled" ? "info" : "success",
+      explorerPath: jobOutputPathRef.current
+    });
+  }, [showToast]);
 
-  const notifyCaptureJobTerminal = useCallback(
-    (next: CaptureJob) => {
-      if (next.status !== "running") {
-        showToast(`Video export ${next.status}: saved ${next.saved || 0}, skipped ${next.skipped || 0}.`);
+  const jobId = job?.id;
+  useEffect(() => {
+    if (!running || !jobId) return;
+    let disposed = false;
+    let timer: number;
+    async function poll(id: string) {
+      try {
+        const next = await getCaptureJob(id);
+        if (disposed) return;
+        updateCaptureJobState(next);
+        if (next.status !== "running") return;
+      } catch (error) {
+        if (!disposed) setStatus(`正在重试读取进度… ${errMessage(error)}`);
       }
-    },
-    [showToast]
-  );
-
-  // Poll running export job
-  usePollingJob({
-    job,
-    pollMs: 500,
-    getJob: getCaptureJob,
-    onUpdate: updateCaptureJobState,
-    onTerminal: notifyCaptureJobTerminal,
-    onError: showError
-  });
+      if (!disposed) timer = window.setTimeout(() => void poll(id), 500);
+    }
+    timer = window.setTimeout(() => void poll(jobId), 500);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [jobId, running, updateCaptureJobState]);
 
   // ---------------------------------------------------------------------------
   // Video list handlers
   // ---------------------------------------------------------------------------
 
-  function changeMode(nextMode: VideoMode) {
-    if (running || nextMode === mode) return;
-    const nextVideos = nextMode === "quick" ? quickVideos : workspaceVideos;
-    const nextIndex = nextMode === "quick" ? quickCurrentIndex : workspaceCurrentIndex;
+  function changeMode(nextMode: VideoMode, nextTab: PageTab = "export") {
+    if (busy || nextMode === mode) return;
     setMode(nextMode);
-    setPageTab("export");
+    setPageTab(nextTab);
     setScrubTime(0);
-    setPreviewBase64("");
-    setManifest(null);
+    setPreviewFrame(null);
+    setLoadedManifest(null);
     setJob(null);
-    setLog("Ready.");
-    setPrefix(nextIndex >= 0 && nextVideos[nextIndex] ? fileStem(nextVideos[nextIndex].name) : "");
+    setLog("就绪。");
+    setLogPath(undefined);
+    jobOutputPathRef.current = undefined;
     setStatus(
       nextMode === "quick"
         ? "Quick Export: add videos and choose an output folder."
@@ -970,15 +836,23 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
     );
   }
 
+  function openTab(tab: PageTab) {
+    if (tab === "segments" && mode === "quick") {
+      changeMode("workspace", tab);
+    } else {
+      setPageTab(tab);
+    }
+  }
+
   function selectVideo(index: number) {
     const video = videos[index];
     if (!video) return;
     setCurrentIndex(index);
     setScrubTime(0);
-    setPrefix(fileStem(video.name));
   }
 
   function removeVideo(index: number) {
+    if (index === currentIndex) setScrubTime(0);
     setVideos((items) => {
       const next = items.filter((_, i) => i !== index);
       setCurrentIndex((cur) => {
@@ -1016,7 +890,6 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
         return [...items, ...added];
       });
       setCurrentIndex((index) => (index >= 0 ? index : 0));
-      if (!prefix) setPrefix(fileStem(selected[0].name));
       setScrubTime(0);
       setStatus(`Added ${selected.length} video(s).`);
     } catch (err) {
@@ -1037,7 +910,7 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
     if (!outputRoot) return;
     try {
       const opened = await openVideoOutputFolder(outputRoot);
-      if (!opened) showToast("The output folder is not available.", { variant: "error" });
+      if (!opened) showToast("无法打开输出文件夹。", { variant: "error" });
     } catch (err) {
       showError(err);
     }
@@ -1048,12 +921,12 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
   // ---------------------------------------------------------------------------
 
   function handleAddSegment() {
-    if (!current) return;
+    if (!current || !manifest) return;
     const durationMs = secondsToMs(current.duration);
     const startMs = secondsToMs(clamp(scrubTime, 0, current.duration));
     const endMs = secondsToMs(clamp(scrubTime + Math.min(5, current.duration || 5), 0, current.duration));
     const seg = createVideoSegment(current.path, startMs, endMs, durationMs);
-    setManifest((prev) => {
+    setLoadedManifest((prev) => {
       if (!prev) return prev;
       return { ...prev, segments: [...prev.segments, seg], updatedAt: new Date().toISOString() };
     });
@@ -1065,7 +938,7 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
   ) {
     if (!current) return;
     const durationMs = secondsToMs(current.duration);
-    setManifest((prev) => {
+    setLoadedManifest((prev) => {
       if (!prev) return prev;
       const segments = prev.segments.map((seg) => {
         if (seg.id !== id) return seg;
@@ -1079,7 +952,7 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
   }
 
   function handleRemoveSegment(id: string) {
-    setManifest((prev) => {
+    setLoadedManifest((prev) => {
       if (!prev) return prev;
       return {
         ...prev,
@@ -1094,40 +967,51 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
     setSaving(true);
     try {
       await saveVideoSegmentManifest(workspaceRoot, manifest);
-      showToast("Segments saved.");
+      setSavedSegmentPath(segmentPath);
+      showToast("Segments saved.", { explorerPath: segmentPath });
     } catch (err) {
       showError(err);
     } finally {
       setSaving(false);
     }
   }
-
   // ---------------------------------------------------------------------------
   // Export tab handlers
   // ---------------------------------------------------------------------------
 
   async function captureCurrentFrame() {
+    if (running || captureActionRef.current) return;
     if (!current || !outputRoot) {
       showToast("Choose a video and output folder first.", { variant: "error" });
       return;
     }
+    captureActionRef.current = true;
+    setCaptureAction("frame");
     try {
       const written = await saveVideoFrame(
         current.path,
         outputRoot,
         scrubTime,
-        prefix || fileStem(current.name),
+        prefix.trim(),
         format
       );
-      setLog(`Saved ${written}`);
-      setStatus(`Saved frame at ${formatClock(scrubTime)}.`);
+      const path = workspaceAbsolute(workspaceRoot, written);
+      setLog(`已保存 ${written}`);
+      setLogPath(path);
+      setStatus(`已保存 ${formatClock(scrubTime)} 处的帧。`);
+      showToast(`已保存 ${formatClock(scrubTime)} 处的帧。`, { explorerPath: path });
     } catch (err) {
       showError(err);
+    } finally {
+      captureActionRef.current = false;
+      setCaptureAction(null);
     }
   }
 
   async function exportVideos(scope: "current" | "all") {
-    const selectedVideos = scope === "current" && current ? [current] : videos;
+    if (running || captureActionRef.current) return;
+    const selectedVideos = (scope === "current" ? (current ? [current] : []) : videos)
+      .filter((item) => frameCount(item.segments) > 0);
     if (!selectedVideos.length || !outputRoot) {
       showToast("Choose videos and output folder first.", { variant: "error" });
       return;
@@ -1139,42 +1023,51 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
     }
     await runWithConfirm(
       {
-        title: "Export video frames",
-        message: `Process ${total} frame(s) from ${selectedVideos.length} video(s)${deduplicateSimilar ? ` and remove frames at least ${similarityPercent}% similar` : ""}?`,
-        confirmLabel: "Export"
+        title: "导出视频帧",
+        message: `从 ${selectedVideos.length} 个视频处理 ${total} 帧${deduplicateSimilar ? `，并跳过相似度至少为 ${similarityPercent}% 的帧` : ""}？`,
+        confirmLabel: "导出"
       },
       async () => {
+        if (captureActionRef.current) return;
+        captureActionRef.current = true;
+        setCaptureAction("export");
         try {
           const next = await startCaptureJobs({
             jobs: selectedVideos.map((v) => ({
               path: v.path,
-              prefix: prefix || fileStem(v.name),
+              prefix: prefix.trim(),
               segments: v.segments
             })),
             outputRoot,
-            prefix,
+            prefix: prefix.trim(),
             format,
             total,
             deduplicateSimilar,
             similarityThreshold: similarityPercent / 100
           });
-          setJob(next);
-          setStatus(`${next.status}: ${next.saved || 0}/${total}`);
-          setLog(JSON.stringify(next, null, 2));
+          const path = workspaceAbsolute(workspaceRoot, outputRoot);
+          jobOutputPathRef.current = path;
+          setLogPath(path);
+          updateCaptureJobState(next);
         } catch (err) {
           showError(err);
+        } finally {
+          captureActionRef.current = false;
+          setCaptureAction(null);
         }
       }
     );
   }
 
   async function cancelJob() {
-    if (!job?.id) return;
+    if (!job?.id || !running || stoppingRef.current) return;
+    stoppingRef.current = true;
+    setStopping(true);
     try {
-      const next = await cancelCaptureJob(job.id);
-      setJob(next);
-      setStatus(next.detail || "Cancelling...");
+      await cancelCaptureJob(job.id);
     } catch (err) {
+      stoppingRef.current = false;
+      setStopping(false);
       showError(err);
     }
   }
@@ -1183,176 +1076,227 @@ export function VideoCapturePage({ onReady, active = true }: Props) {
   // Render
   // ---------------------------------------------------------------------------
 
+  const jobHasErrors = Boolean(job?.errors?.length || job?.status === "error");
+  const isExportTab = pageTab === "export";
   const videoMeta = current
     ? `${current.width}x${current.height} | ${formatClock(current.duration)}`
     : "No video loaded";
 
   return (
     <main className="video-workspace">
-      {/* Segments tab: single-column layout with preview + manifest */}
-      {pageTab === "segments" ? (
-        <>
-          <section className="panel">
-            <div className="panel-header">
-              <span>Video Segments</span>
-              <span className="status">{videoMeta}</span>
-            </div>
-            <SegmentsTab
-              current={current}
-              scrubTime={scrubTime}
-              setScrubTime={setScrubTime}
-              isScrubbing={isScrubbing}
-              setIsScrubbing={setIsScrubbing}
-              pending={pending}
-              previewBase64={previewBase64}
-              format={format}
-              manifest={manifest}
-              saving={saving}
-              onAddSegment={handleAddSegment}
-              onUpdateSegment={handleUpdateSegment}
-              onRemoveSegment={handleRemoveSegment}
-              onSave={() => void handleSaveSegments()}
-              onSetCurrentTime={setScrubTime}
-            />
-          </section>
-
-          <aside className="panel">
-            <div className="panel-header">
-              <span>Videos</span>
-              <span className="status">{videos.length} loaded</span>
-            </div>
-            <div className="panel-body video-control-stack">
-              <VideoModeSwitch mode={mode} disabled={running} onChange={changeMode} />
-              {/* Tab switcher — inside segments branch so pageTab is always "segments" here */}
-              <div className="row" style={{ gap: 4 }}>
-                <button type="button" className="primary" onClick={() => setPageTab("segments")}>
-                  Segments
-                </button>
-                <button type="button" onClick={() => setPageTab("export")}>
-                  Export Frames
-                </button>
-              </div>
-
-              <div className="row workspace-toolbar" style={{ marginTop: 8 }}>
-                <button
-                  className="primary"
-                  type="button"
-                  onClick={() => chooseWorkspaceFolder().catch(showError)}
-                  disabled={running}
-                >
-                  Open Workspace
-                </button>
-                <button className="primary" type="button" onClick={() => void addVideos()} disabled={running}>
-                  Add Video
-                </button>
-              </div>
-
-              <div className="video-list">
-                {videos.length ? (
-                  videos.map((video, index) => (
-                    <div
-                      className={`video-list-item${index === currentIndex ? " active" : ""}`}
-                      key={video.path}
-                    >
-                      <button
-                        type="button"
-                        className="video-list-select"
-                        onClick={() => selectVideo(index)}
-                        disabled={running}
-                      >
-                        {video.name}
-                      </button>
-                      <button
-                        type="button"
-                        className="video-list-remove"
-                        onClick={() => removeVideo(index)}
-                        disabled={running}
-                        aria-label={`Remove ${video.name}`}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  ))
-                ) : (
-                  <div className="empty">Add a video to start defining segments.</div>
-                )}
-              </div>
-
-              {manifest ? (
-                <div className="hint" style={{ marginTop: 4 }}>
-                  {manifest.segments.length} segment(s) defined
-                  {manifest.updatedAt ? ` · saved ${new Date(manifest.updatedAt).toLocaleString()}` : ""}
-                </div>
-              ) : null}
-            </div>
-          </aside>
-        </>
-      ) : (
-        /* Export tab: two-panel layout matching original design */
-        <>
-          {/* Tab switcher injected as overlay row — reuse aside panel header area */}
-          <section className="panel" style={{ display: "contents" }}>
-            <ExportTab
-              mode={mode}
-              onModeChange={changeMode}
-              current={current}
-              scrubTime={scrubTime}
-              setScrubTime={setScrubTime}
-              isScrubbing={isScrubbing}
-              setIsScrubbing={setIsScrubbing}
-              pending={pending}
-              previewBase64={previewBase64}
-              format={format}
-              setFormat={setFormat}
-              deduplicateSimilar={deduplicateSimilar}
-              setDeduplicateSimilar={setDeduplicateSimilar}
-              similarityPercent={similarityPercent}
-              setSimilarityPercent={setSimilarityPercent}
-              videos={videos}
-              currentIndex={currentIndex}
-              outputRoot={outputRoot}
-              prefix={prefix}
-              setPrefix={setPrefix}
-              running={running}
-              job={job}
-              totalFrames={totalFrames}
-              currentFrames={currentFrames}
-              status={status}
-              log={log}
-              onAddVideos={() => void addVideos()}
-              onRemoveVideo={removeVideo}
-              onSelectVideo={selectVideo}
-              onUpdateCaptureSegment={updateCaptureSegment}
-              onChooseOutput={() => void chooseOutput()}
-              onOpenOutput={() => void openOutput()}
-              onCaptureFrame={() => void captureCurrentFrame()}
-              onExportVideos={(scope) => void exportVideos(scope)}
-              onCancelJob={() => void cancelJob()}
-              onOpenWorkspace={() => chooseWorkspaceFolder().catch(showError)}
-            />
-          </section>
-          {/* Tab switcher floating in the sidebar */}
-          <div
-            style={{
-              position: "absolute",
-              top: 8,
-              right: 8,
-              display: "flex",
-              gap: 4,
-              zIndex: 10
+      <section className="panel video-preview-panel">
+        <div className="panel-header">
+          <span>{isExportTab ? "Video" : "Video Segments"}</span>
+          <span className="status">{videoMeta}</span>
+        </div>
+        {isExportTab ? (
+          <ExportStage
+            current={current}
+            scrubTime={scrubTime}
+            setScrubTime={setScrubTime}
+            setIsScrubbing={setIsScrubbing}
+            preview={preview}
+            busy={busy}
+            readySegmentCount={manifest?.segments.filter((segment) => segment.enabled).length ?? 0}
+            onUseWorkspaceSegments={() => {
+              if (!manifest || !current || busy) return;
+              const segments = captureSegmentsFromManifest(
+                manifest.segments, current.duration, current.segments[0]?.interval ?? 1
+              );
+              if (!segments.length) return;
+              setVideos((items) => items.map((item) => item.path === current.path ? { ...item, segments } : item));
             }}
-          >
-            {mode === "workspace" ? (
-              <button type="button" onClick={() => setPageTab("segments")}>
-                Segments
-              </button>
-            ) : null}
-            <button type="button" className="primary" onClick={() => setPageTab("export")}>
-              Export Frames
+            onUpdateCaptureSegment={updateCaptureSegment}
+          />
+        ) : (
+          <SegmentsTab
+            current={current}
+            scrubTime={scrubTime}
+            setScrubTime={setScrubTime}
+            setIsScrubbing={setIsScrubbing}
+            preview={preview}
+            manifest={manifest}
+            saving={saving}
+            onAddSegment={handleAddSegment}
+            onUpdateSegment={handleUpdateSegment}
+            onRemoveSegment={handleRemoveSegment}
+            onSetCurrentTime={setScrubTime}
+          />
+        )}
+      </section>
+
+      <aside className="panel sb-inspector video-inspector" aria-label="视频导出与片段">
+        <div className="sb-inspector__tabs" role="group" aria-label="视频工具">
+          <button type="button" aria-pressed={isExportTab} onClick={() => openTab("export")}>
+            <IconDownload /> 导出帧
+          </button>
+          <button type="button" aria-pressed={!isExportTab} onClick={() => openTab("segments")} disabled={busy}>
+            <IconVideo /> 片段
+          </button>
+        </div>
+        <div className="sb-inspector__body video-inspector__body">
+          <VideoSourceList
+            workspaceRoot={workspaceRoot}
+            mode={mode}
+            busy={busy || saving}
+            videos={videos}
+            currentIndex={currentIndex}
+            onModeChange={changeMode}
+            onAdd={() => void addVideos()}
+            onChooseWorkspace={() => chooseWorkspaceFolder().catch(showError)}
+            onSelect={selectVideo}
+            onRemove={removeVideo}
+          />
+          {isExportTab ? (
+            <>
+              <section className="video-inspector__section" aria-labelledby="video-output-heading">
+                <h2 id="video-output-heading">输出设置</h2>
+                <div className="video-inspector__folder">
+                  {outputRoot ? (
+                    <button
+                      type="button"
+                      className="video-inspector__path"
+                      title={outputRoot}
+                      data-explorer-path={workspaceAbsolute(workspaceRoot, outputRoot)}
+                      aria-label={`打开输出文件夹 ${outputRoot}`}
+                      onClick={() => void openOutput()}
+                    >
+                      <IconFolder />
+                      <span className="video-inspector__ellipsis video-inspector__path-text">
+                        <bdi dir="ltr">{outputRoot}</bdi>
+                      </span>
+                    </button>
+                  ) : (
+                    <span className="video-inspector__path"><IconFolder /> 选择输出文件夹</span>
+                  )}
+                  <button type="button" onClick={() => void chooseOutput()} disabled={busy}>浏览…</button>
+                </div>
+                <div className="video-inspector__settings">
+                  <label className="video-inspector__field">
+                    文件名前缀
+                    <input
+                      value={prefix}
+                      onChange={(event) => setPrefix(event.target.value)}
+                      disabled={busy}
+                      placeholder="源视频名称"
+                    />
+                  </label>
+                  <div className="video-inspector__choice" role="group" aria-label="输出格式">
+                    {(["png", "jpg"] as const).map((choice) => (
+                      <button
+                        type="button"
+                        key={choice}
+                        aria-pressed={format === choice}
+                        onClick={() => setFormat(choice)}
+                        disabled={busy}
+                      >
+                        {choice.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="video-inspector__settings">
+                  <label className="video-inspector__field">
+                    相似帧去重
+                    <input
+                      className="video-inspector__switch"
+                      type="checkbox"
+                      role="switch"
+                      checked={deduplicateSimilar}
+                      onChange={(event) => setDeduplicateSimilar(event.target.checked)}
+                      disabled={busy}
+                    />
+                  </label>
+                  <div className="video-inspector__percent">
+                    <CommittedNumberInput
+                      label="相似度阈值（百分比）"
+                      min={80}
+                      max={100}
+                      step={0.5}
+                      value={similarityPercent}
+                      disabled={busy || !deduplicateSimilar}
+                      onCommit={setSimilarityPercent}
+                    />
+                    <span aria-hidden="true">%</span>
+                  </div>
+                </div>
+              </section>
+              <section className="video-inspector__section" aria-labelledby="video-estimate-heading">
+                <div className="video-inspector__heading">
+                  <h2 id="video-estimate-heading">预计帧数</h2>
+                  <div className="video-inspector__estimate">
+                    <span><strong>{currentFrames.toLocaleString()}</strong> 当前</span>
+                    <span aria-hidden="true">/</span>
+                    <span><strong>{totalFrames.toLocaleString()}</strong> 全部</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="video-inspector__capture"
+                  onClick={() => void captureCurrentFrame()}
+                  disabled={!current || !outputRoot || busy}
+                >
+                  <IconBox /> {captureAction === "frame" ? "正在保存…" : "截取当前帧"}
+                </button>
+              </section>
+              {running ? (
+                <JobStatusPanel
+                  className="video-inspector__progress"
+                  running
+                  done={job?.processed ?? job?.saved ?? 0}
+                  total={job?.total || totalFrames || 1}
+                  detail={stopping ? "正在停止…" : status}
+                />
+              ) : null}
+              <details className="video-inspector__log" data-explorer-path={logPath}>
+                <summary>
+                  <IconChevronRight size={14} /> 任务日志
+                  {job && !running && jobHasErrors ? (
+                    <IconAlert className="video-inspector__warning" role="img" aria-hidden={false} aria-label="导出有错误" />
+                  ) : job?.status === "done" ? (
+                    <span className="video-inspector__done" role="img" aria-label="导出完成"><IconCheck size={12} /></span>
+                  ) : null}
+                </summary>
+                {job && !running ? <p className="video-inspector__hint">{status}</p> : null}
+                <LogPanel>{log}</LogPanel>
+              </details>
+            </>
+          ) : (
+            <section className="video-inspector__section" data-explorer-path={savedSegmentPath === segmentPath ? segmentPath : undefined}>
+              <h2>工作区片段</h2>
+              <p className="video-inspector__hint">
+                {manifest ? `已定义 ${manifest.segments.length} 个片段` :
+                  workspaceRoot.trim() ? "选择一个视频以编辑片段。" : "打开工作区后可编辑片段。"}
+              </p>
+            </section>
+          )}
+        </div>
+        <div className="sb-inspector__footer video-inspector__footer">
+          {!isExportTab ? (
+            <button type="button" className="ui-btn--solid" onClick={() => void handleSaveSegments()} disabled={!manifest || saving}>
+              {saving ? "正在保存…" : "保存片段"}
             </button>
-          </div>
-        </>
-      )}
+          ) : running ? (
+            <button type="button" className="danger" onClick={() => void cancelJob()} disabled={stopping}>
+              {stopping ? "正在停止…" : "停止导出"}
+            </button>
+          ) : (
+            <>
+              <button type="button" onClick={() => void exportVideos("current")} disabled={!currentFrames || !outputRoot || busy}>
+                导出当前片段
+              </button>
+              <button
+                type="button"
+                className="ui-btn--solid"
+                onClick={() => void exportVideos("all")}
+                disabled={!totalFrames || !outputRoot || busy}
+              >
+                {captureAction === "export" ? "正在启动…" : "全部导出"}
+              </button>
+            </>
+          )}
+        </div>
+      </aside>
     </main>
   );
 }

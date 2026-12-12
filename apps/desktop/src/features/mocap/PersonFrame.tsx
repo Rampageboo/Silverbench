@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { workspaceAbsolute } from "../../workspace/layout";
 import { videoFrameUrl } from "../video/videoCaptureApi";
 
 type Roi = [number, number, number, number];
@@ -50,8 +51,9 @@ export function PersonFrame({
     <div className="mc-edit">
       <div
         className="mc-roi"
+        data-explorer-path={video ? workspaceAbsolute(workspaceRoot, video) : undefined}
         onPointerDown={(event) => {
-          if (disabled) return;
+          if (disabled || event.button !== 0) return;
           const point = toSource(event);
           if (!point) return;
           event.currentTarget.setPointerCapture(event.pointerId);

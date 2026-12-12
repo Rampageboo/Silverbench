@@ -42,9 +42,12 @@ export function trainLabelPathForImage(imagePath: string) {
 export function possibleLabelPathsForImage(imagePath: string) {
   const stem = imagePath.split("/").pop()?.replace(/\.[^.]+$/, "") || "";
   const parts = imagePath.split("/");
-  const candidates: string[] = [];
-  if (parts[0] === "images") candidates.push(["labels", ...parts.slice(1)].join("/").replace(/\.[^.]+$/, ".txt"));
-  candidates.push(`labels/train/${stem}.txt`, `labels/val/${stem}.txt`, `labels/${stem}.txt`, imagePath.replace(/\.[^.]+$/, ".txt"));
+  const adjacent = imagePath.replace(/\.[^.]+$/, ".txt");
+  // Never borrow a train label for an identically named validation image (or vice versa).
+  if (parts[0] === "images") return [adjacent.replace(/^images\//, "labels/"), adjacent];
+  if (parts[1] === "images") return [adjacent.replace("/images/", "/labels/"), adjacent];
+  if (["train", "val", "test"].includes(parts[0])) return [`labels/${adjacent}`, adjacent];
+  const candidates = [adjacent, `labels/${stem}.txt`, `labels/train/${stem}.txt`];
   return [...new Set(candidates)];
 }
 

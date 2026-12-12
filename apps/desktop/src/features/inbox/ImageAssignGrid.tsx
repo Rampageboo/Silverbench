@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as api from "../../api";
 import { assignVisualState, thumbMediaClasses } from "../image-pool/metadata";
@@ -154,6 +155,7 @@ export function ImageAssignGrid({
             return (
               <article
                 key={item.filename}
+                data-explorer-path={workspaceAbsolute(workspaceRoot, item.imagePath)}
                 className={`thumb image-pool-entry inbox-entry${isSelected ? " selected" : ""}`}
                 onClick={(event) =>
                   onSelect(index, {

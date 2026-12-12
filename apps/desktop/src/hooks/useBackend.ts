@@ -16,10 +16,12 @@ export function useBackend(pollMs = 1500, disconnectGraceMs = 4500) {
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
+    let timer: number;
 
     async function checkHealth() {
       try {
-        const data = (await api.health()) as BackendHealth;
+        const data = (await api.health(controller.signal)) as BackendHealth;
         if (!cancelled) {
           setHealth(data);
           const schema = Number(data.apiSchemaVersion || 0);
@@ -46,14 +48,17 @@ export function useBackend(pollMs = 1500, disconnectGraceMs = 4500) {
           setError(errMessage(err));
           setConnected(wasRecentlyHealthy);
         }
+      } finally {
+        // Do not let an older, slow response overwrite a newer health result.
+        if (!cancelled) timer = window.setTimeout(checkHealth, pollMs);
       }
     }
 
-    checkHealth();
-    const timer = window.setInterval(checkHealth, pollMs);
+    void checkHealth();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      controller.abort();
+      window.clearTimeout(timer);
     };
   }, [disconnectGraceMs, pollMs]);
 

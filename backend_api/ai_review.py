@@ -88,6 +88,24 @@ def create_router(service: AiReviewService, authorize_workspace: Callable) -> AP
     def ledger(limit: int = Query(default=50, ge=1, le=200)):
         return {"requests": call(service.ledger, limit)}
 
+    @router.get("/history/box-reviews")
+    def box_history(
+        workspace_root: str = Query(min_length=1, max_length=4096),
+        filename: str = Query(min_length=1, max_length=4096),
+        limit: int = Query(default=20, ge=1, le=50),
+        before: int | None = Query(default=None, ge=1, le=9_223_372_036_854_775_807),
+    ):
+        call(authorize_workspace, workspace_root)
+        return call(service.box_history, workspace_root, filename, limit=limit, before=before)
+
+    @router.get("/history/captions")
+    def caption_history(
+        asset_id: str = Query(min_length=1, max_length=128),
+        limit: int = Query(default=20, ge=1, le=50),
+        before: int | None = Query(default=None, ge=1, le=9_223_372_036_854_775_807),
+    ):
+        return call(service.caption_history, asset_id, limit=limit, before=before)
+
     @router.get("/requests/{request_id}")
     def request_record(request_id: str):
         row = call(service.request, request_id)

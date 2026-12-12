@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspace } from "../../app/useWorkspace";
 import { LogPanel } from "../../components/workbench/LogPanel";
 import { useRunWithConfirm } from "../../components/workbench/useRunWithConfirm";
@@ -27,7 +27,7 @@ type FolderItem = { path: string; name: string; backendPath: string };
 
 type Props = { onReady?: () => void };
 
-const GRID_LIMIT = 500;
+const PAGE_SIZE = 48;
 
 async function drawBase64ToCanvas(canvas: HTMLCanvasElement | null, base64: string) {
   if (!canvas || !base64) return;
@@ -64,12 +64,25 @@ export function MaskNoisePage({ onReady }: Props) {
   const [settings, setSettings] = useState<MaskNoiseSettings>(defaultMaskNoiseSettings);
   const [folderRoot, setFolderRoot] = useState("");
   const [folderItems, setFolderItems] = useState<FolderItem[]>([]);
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(0);
+  const filtered = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return needle ? folderItems.filter((item) => item.path.toLowerCase().includes(needle)) : folderItems;
+  }, [folderItems, search]);
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount - 1);
+  const offset = currentPage * PAGE_SIZE;
+  const shownItems = filtered.slice(offset, offset + PAGE_SIZE);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [anchorPath, setAnchorPath] = useState("");
   const [photoPath, setPhotoPath] = useState("");
+  const [photoRevealPath, setPhotoRevealPath] = useState("");
   const [photoName, setPhotoName] = useState("");
   const [photoSize, setPhotoSize] = useState("");
   const [maskPath, setMaskPath] = useState("");
+  const [maskRevealPath, setMaskRevealPath] = useState("");
+  const [savedOutputPath, setSavedOutputPath] = useState("");
   const [maskSize, setMaskSize] = useState("");
   const [outputRoot, setOutputRoot] = useState("");
   const [log, setLog] = useState("Ready.");
@@ -106,7 +119,7 @@ export function MaskNoisePage({ onReady }: Props) {
       name: path.split("/").pop() || path,
       backendPath: joinBackendPath(rootPath, path)
     }));
-    const validSelected = new Set([...keepSelected].filter((path) => paths.includes(path)));
+    const validSelected = new Set(paths.filter((path) => keepSelected.has(path)));
     setFolderRoot(rootPath);
     setFolderItems(items);
     setSelectedPaths(validSelected);
@@ -119,6 +132,8 @@ export function MaskNoisePage({ onReady }: Props) {
       if (!rootPath) return;
       setPending(true);
       await loadFolder(rootPath);
+      setPage(0);
+      setSearch("");
       setLog(`Imported folder.\nClick thumbnails to select/preview.`);
     } catch (err) {
       showError(err);
@@ -138,19 +153,28 @@ export function MaskNoisePage({ onReady }: Props) {
     }
   }
 
-  async function loadImagePath(path: string, kind: "photo" | "mask") {
+  async function loadImagePath(path: string, kind: "photo" | "mask", sourcePath = path) {
     const base64 = await readMaskImageBase64(path);
     const name = path.split(/[\\/]/).pop() || path;
     if (kind === "mask") {
       await drawBase64ToCanvas(maskMapRef.current, base64);
       setMaskPath(path);
+      setMaskRevealPath(sourcePath);
       const canvas = maskMapRef.current;
       setMaskSize(canvas ? `${canvas.width}x${canvas.height}` : "");
     } else {
       await drawBase64ToCanvas(photoRef.current, base64);
-      await drawBase64ToCanvas(outputRef.current, base64);
+      const source = photoRef.current;
+      const output = outputRef.current;
+      if (source && output) {
+        output.width = source.width;
+        output.height = source.height;
+        output.getContext("2d")?.drawImage(source, 0, 0);
+      }
       clearCanvas(diffRef.current);
       setPhotoPath(path);
+      setPhotoRevealPath(sourcePath);
+      setSavedOutputPath("");
       setPhotoName(name);
       const canvas = photoRef.current;
       setPhotoSize(canvas ? `${canvas.width}x${canvas.height}` : "");
@@ -161,27 +185,30 @@ export function MaskNoisePage({ onReady }: Props) {
     try {
       const path = await chooseMaskImageFile(kind === "mask" ? "Choose Black/White Mask" : "Choose Photo");
       if (!path) return;
+      setPending(true);
       await loadImagePath(path, kind);
     } catch (err) {
       showError(err);
+    } finally {
+      setPending(false);
     }
   }
 
   async function loadDroppedFile(file: File, kind: "photo" | "mask") {
     const base64 = await fileToBase64(file);
     const backendPath = await saveMaskNoiseTempImage(file.name || `${kind}.png`, base64, workspaceRoot);
-    await loadImagePath(backendPath, kind);
+    await loadImagePath(backendPath, kind, "");
   }
 
-  async function selectFolderItem(item: FolderItem, index: number, event: React.MouseEvent) {
-    const shown = folderItems.slice(0, GRID_LIMIT);
+  async function selectFolderItem(item: FolderItem, index: number, event: React.MouseEvent | React.KeyboardEvent) {
+    if (pending) return;
     let nextSelected = new Set(selectedPaths);
     if (event.shiftKey && anchorPath) {
-      const anchorIndex = shown.findIndex((entry) => entry.path === anchorPath);
+      const anchorIndex = filtered.findIndex((entry) => entry.path === anchorPath);
       const start = Math.max(0, Math.min(anchorIndex >= 0 ? anchorIndex : index, index));
       const end = Math.max(anchorIndex >= 0 ? anchorIndex : index, index);
       nextSelected = new Set();
-      for (let i = start; i <= end; i += 1) nextSelected.add(shown[i].path);
+      for (let i = start; i <= end; i += 1) nextSelected.add(filtered[i].path);
     } else if (event.ctrlKey || event.metaKey) {
       if (nextSelected.has(item.path)) nextSelected.delete(item.path);
       else nextSelected.add(item.path);
@@ -191,12 +218,19 @@ export function MaskNoisePage({ onReady }: Props) {
       setAnchorPath(item.path);
     }
     setSelectedPaths(nextSelected);
-    await loadImagePath(item.backendPath, "photo");
+    setPending(true);
+    try {
+      await loadImagePath(item.backendPath, "photo");
+    } catch (error) {
+      showError(error);
+    } finally {
+      setPending(false);
+    }
   }
 
   const ensureThumbUrl = useCallback(
     async (item: FolderItem) =>
-      getThumbUrl(item.path, async () => {
+      getThumbUrl(item.backendPath, async () => {
         const base64 = await readMaskImageBase64(item.backendPath);
         const blob = await fetch(`data:image/jpeg;base64,${base64}`).then((r) => r.blob());
         return URL.createObjectURL(blob);
@@ -212,6 +246,7 @@ export function MaskNoisePage({ onReady }: Props) {
     setPending(true);
     try {
       const payload = await maskNoisePreview(photoPath, maskPath, settings);
+      setSavedOutputPath("");
       await drawBase64ToCanvas(outputRef.current, payload.outputBase64);
       await drawBase64ToCanvas(diffRef.current, payload.diffBase64);
       setLog(
@@ -234,6 +269,7 @@ export function MaskNoisePage({ onReady }: Props) {
       const result = await maskNoiseSaveOne(photoPath, maskPath, outputRoot, settings);
       await drawBase64ToCanvas(outputRef.current, result.outputBase64);
       await drawBase64ToCanvas(diffRef.current, result.diffBase64);
+      setSavedOutputPath(result.output);
       setLog(`Saved: ${result.output}`);
     } catch (err) {
       showError(err);
@@ -251,6 +287,7 @@ export function MaskNoisePage({ onReady }: Props) {
     try {
       const result = await maskNoiseExportFolder(folderRoot, maskPath, outputRoot, settings);
       if (result.firstPreview) {
+        setSavedOutputPath("");
         await drawBase64ToCanvas(outputRef.current, result.firstPreview.outputBase64);
         await drawBase64ToCanvas(diffRef.current, result.firstPreview.diffBase64);
       }
@@ -305,7 +342,7 @@ export function MaskNoisePage({ onReady }: Props) {
     await runWithConfirm(
       {
         title: "Delete images",
-        message: `Delete ${items.length} image(s) and matching labels?`,
+        message: `Delete ${items.length} image(s) and matching labels?\n${items.filter((entry) => !shownItems.includes(entry)).length} selected image(s) outside this page.\n${folderRoot}`,
         confirmLabel: "Delete",
         danger: true
       },
@@ -317,6 +354,7 @@ export function MaskNoisePage({ onReady }: Props) {
           if (paths.some((path) => joinBackendPath(folderRoot, path) === photoPath)) {
             setPhotoPath("");
             setPhotoName("");
+            setPhotoSize("");
             clearCanvas(photoRef.current);
             clearCanvas(outputRef.current);
             clearCanvas(diffRef.current);
@@ -333,8 +371,7 @@ export function MaskNoisePage({ onReady }: Props) {
   }
 
   const statusText = `${photoSize ? `photo ${photoSize}` : "no photo"} | ${maskSize ? `mask ${maskSize}` : "no mask"}`;
-  const selectedCount = folderItems.filter((item) => selectedPaths.has(item.path)).length;
-  const shownItems = folderItems.slice(0, GRID_LIMIT);
+  const selectedCount = selectedPaths.size;
 
   return (
     <main className="mask-noise-workspace">
@@ -345,10 +382,10 @@ export function MaskNoisePage({ onReady }: Props) {
         </div>
         <div className="panel-body mask-noise-stack">
           <div className="row">
-            <button type="button" onClick={() => void importFolder()} disabled={pending}>
+            <button type="button" data-explorer-path={folderRoot || undefined} onClick={() => void importFolder()} disabled={pending}>
               Import Folder
             </button>
-            <button type="button" onClick={() => void chooseOutput()} disabled={pending}>
+            <button type="button" data-explorer-path={outputRoot || undefined} onClick={() => void chooseOutput()} disabled={pending}>
               Output Folder
             </button>
             <button type="button" className="primary" onClick={() => void exportAll()} disabled={pending}>
@@ -492,11 +529,14 @@ export function MaskNoisePage({ onReady }: Props) {
               e.preventDefault();
               e.currentTarget.classList.remove("drop-hover");
               const file = e.dataTransfer.files?.[0];
-              if (file) void loadDroppedFile(file, "mask").catch(showError);
+              if (file && !pending) {
+                setPending(true);
+                void loadDroppedFile(file, "mask").catch(showError).finally(() => setPending(false));
+              }
             }}
           >
             <div className="group-title">Mask Preview</div>
-            <canvas ref={maskMapRef} id="maskMapCanvas" />
+            <canvas ref={maskMapRef} id="maskMapCanvas" data-explorer-path={maskRevealPath || undefined} />
           </div>
           <LogPanel>{log}</LogPanel>
         </div>
@@ -505,11 +545,11 @@ export function MaskNoisePage({ onReady }: Props) {
       <section className="panel">
         <div className="panel-header">Preview</div>
         <div className="panel-body mask-noise-preview">
-          <div className="mask-canvas-card">
+          <div className="mask-canvas-card" data-explorer-path={photoRevealPath || undefined}>
             <div className="group-title">Photo {photoName ? `— ${photoName}` : ""}</div>
             <canvas ref={photoRef} id="maskOriginalCanvas" />
           </div>
-          <div className="mask-canvas-card">
+          <div className="mask-canvas-card" data-explorer-path={savedOutputPath || undefined}>
             <div className="group-title">Output</div>
             <canvas ref={outputRef} id="maskOutputCanvas" />
           </div>
@@ -517,27 +557,34 @@ export function MaskNoisePage({ onReady }: Props) {
             <div className="group-title">Diff x8</div>
             <canvas ref={diffRef} id="maskDiffCanvas" />
           </div>
-          <div className="mask-folder-grid" id="maskFolderGrid">
+          <div className="mask-browser">
+          {folderItems.length ? <div className="mask-browser__tools">
+            <input type="search" aria-label="Filter images by path" placeholder="Filter by path…" value={search}
+              onChange={(event) => { setSearch(event.target.value); setPage(0); setAnchorPath(""); }} />
+            <span role="status">{filtered.length ? `${offset + 1}–${offset + shownItems.length}` : 0} / {filtered.length}</span>
+            <button type="button" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>Previous</button>
+            <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>Next</button>
+            <button type="button" disabled={!selectedCount || pending} onClick={() => { setSelectedPaths(new Set()); setAnchorPath(""); }}>
+              Clear ({selectedCount})
+            </button>
+          </div> : null}
+          <div className="mask-folder-grid" id="maskFolderGrid" key={`${folderRoot}:${currentPage}:${search}`}>
             {shownItems.length ? (
               shownItems.map((item, index) => (
                 <MaskFolderThumb
-                  key={item.path}
+                  key={item.backendPath}
                   item={item}
                   selected={selectedPaths.has(item.path)}
                   ensureUrl={ensureThumbUrl}
-                  onSelect={(event) => void selectFolderItem(item, index, event)}
+                  onSelect={(event) => void selectFolderItem(item, offset + index, event)}
                   onDelete={() => void deleteSelected(item)}
                   disabled={pending}
                 />
               ))
             ) : (
-              <div className="empty">Import a folder to see images.</div>
+              <div className="empty">{folderItems.length ? "No images match this filter." : "Import a folder to see images."}</div>
             )}
-            {folderItems.length > GRID_LIMIT ? (
-              <div className="empty">
-                Showing first {GRID_LIMIT}/{folderItems.length} images.
-              </div>
-            ) : null}
+          </div>
           </div>
         </div>
       </section>
@@ -556,27 +603,41 @@ function MaskFolderThumb({
   item: FolderItem;
   selected: boolean;
   ensureUrl: (item: FolderItem) => Promise<string>;
-  onSelect: (event: React.MouseEvent) => void;
+  onSelect: (event: React.MouseEvent | React.KeyboardEvent) => void;
   onDelete: () => void;
   disabled: boolean;
 }) {
+  const element = useRef<HTMLDivElement>(null);
   const [src, setSrc] = useState("");
   useEffect(() => {
     let cancelled = false;
-    ensureUrl(item)
-      .then((url) => {
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting || cancelled) return;
+      observer.disconnect();
+      ensureUrl(item).then((url) => {
         if (!cancelled) setSrc(url);
-      })
-      .catch(() => {});
+      }).catch(() => {});
+    }, { rootMargin: "140px" });
+    if (element.current) observer.observe(element.current);
     return () => {
       cancelled = true;
+      observer.disconnect();
     };
   }, [item, ensureUrl]);
 
   return (
     <div
       className={`mask-folder-item${selected ? " selected" : ""}`}
+      data-explorer-path={item.backendPath}
+      ref={element}
       onClick={onSelect}
+      aria-pressed={selected}
+      onKeyDown={(event) => {
+        if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          onSelect(event);
+        }
+      }}
       role="button"
       tabIndex={0}
     >

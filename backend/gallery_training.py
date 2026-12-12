@@ -47,6 +47,9 @@ def context_from_receipt(receipt):
         states.append(setup.get("maskCaption") or "wearing an eye mask")
     if shown is False and "eyes fully visible" in str(receipt.get("caption", "")).casefold():
         states.append("eyes fully visible")
+    if "part_states" in shot:
+        states.extend(shot.get("part_tags", []))
+        bounds.update(partStates=shot["part_states"], partExcludedTags=shot.get("part_excluded_tags", []))
     return {**bounds, "states": states}
 
 

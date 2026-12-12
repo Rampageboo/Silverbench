@@ -18,11 +18,13 @@ type Props = {
  * Image support remains complete, but it no longer dictates the application shell.
  */
 export function ImageWorkspaceToolPage({ active, tab, onReady, onStatusText }: Props) {
+  const poolActive = active && tab === "image-pool";
+  const reviewActive = active && tab === "yolo";
   return (
     <KeepAliveProvider>
-      <KeepAlivePanel panelKey="image-pool" active={active && tab === "image-pool"}>
+      <KeepAlivePanel panelKey="image-pool" active={poolActive}>
         <FeatureErrorBoundary label="Image Pool">
-          <ImagePoolPage onReady={onReady} onStatusText={onStatusText} />
+          <ImagePoolPage active={poolActive} onReady={onReady} onStatusText={onStatusText} />
         </FeatureErrorBoundary>
       </KeepAlivePanel>
       <KeepAlivePanel panelKey="inbox" active={active && tab === "inbox"}>
@@ -30,9 +32,9 @@ export function ImageWorkspaceToolPage({ active, tab, onReady, onStatusText }: P
           <ImageAssignPage onReady={onReady} onStatusText={onStatusText} />
         </FeatureErrorBoundary>
       </KeepAlivePanel>
-      <KeepAlivePanel panelKey="dataset-review" active={active && tab === "yolo"}>
+      <KeepAlivePanel panelKey="dataset-review" active={reviewActive}>
         <FeatureErrorBoundary label="Dataset Review">
-          <DatasetReviewPage onReady={onReady} onStatusText={onStatusText} />
+          <DatasetReviewPage active={reviewActive} onReady={onReady} onStatusText={onStatusText} />
         </FeatureErrorBoundary>
       </KeepAlivePanel>
     </KeepAliveProvider>

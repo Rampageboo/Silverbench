@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { sameWorkspacePath } from "../../workspace/layout";
 import { useWorkspace } from "../../app/useWorkspace";
 import { FolderPickerRow } from "../../components/workbench/FolderPickerRow";
 import { LogPanel } from "../../components/workbench/LogPanel";
@@ -27,8 +28,10 @@ export function MergePage({ onReady }: Props) {
   const { showToast } = useToast();
   const runWithConfirm = useRunWithConfirm();
   const [task, setTask] = useState<MergeTask>("detect");
-  const [targetRoot, setTargetRoot] = useState("");
-  const [targetExplicit, setTargetExplicit] = useState(false);
+  const [manualTarget, setManualTarget] = useState<string | null>(null);
+  const [workspaceTarget, setWorkspaceTarget] = useState<{ root: string; detect: string; classify: string }>();
+  const automaticTarget = workspaceTarget?.root === workspaceRoot ? workspaceTarget[task] : "";
+  const targetRoot = (manualTarget ?? automaticTarget).trim();
   const [sources, setSources] = useState<MergeSource[]>([]);
   const [autoRename, setAutoRename] = useState(true);
   const [status, setStatus] = useState("No target folder");
@@ -42,40 +45,25 @@ export function MergePage({ onReady }: Props) {
     [showToast]
   );
 
-  const syncTarget = useCallback(async (root: string, mergeTask: MergeTask, explicit: boolean) => {
-    if (explicit || !root.trim()) return;
-    try {
-      const info = await loadMergeWorkspace(root);
-      const nextTarget = mergeTask === "classify" ? info.clfDataset : info.detectDataset;
-      if (nextTarget) {
-        setTargetRoot(nextTarget);
-        setStatus(nextTarget.split(/[\\/]/).pop() || nextTarget);
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
   useEffect(() => {
     let cancelled = false;
-    async function load() {
-      if (!workspaceRoot.trim()) {
-        onReady?.();
-        return;
-      }
-      try {
-        await syncTarget(workspaceRoot, task, targetExplicit);
-      } catch (err) {
-        if (!cancelled) showError(err);
-      } finally {
-        if (!cancelled) onReady?.();
-      }
+    setWorkspaceTarget(undefined);
+    setManualTarget(null);
+    if (!workspaceRoot.trim()) {
+      onReady?.();
+      return;
     }
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, [workspaceRoot, task, targetExplicit, onReady, showError, syncTarget]);
+    void loadMergeWorkspace(workspaceRoot).then((info) => {
+      if (cancelled) return;
+      if (!info.ok) throw new Error(info.error || "Cannot read workspace.");
+      setWorkspaceTarget({ root: workspaceRoot, detect: info.detectDataset || "", classify: info.clfDataset || "" });
+    }).catch((error) => {
+      if (!cancelled) showError(error);
+    }).finally(() => {
+      if (!cancelled) onReady?.();
+    });
+    return () => { cancelled = true; };
+  }, [workspaceRoot, onReady, showError]);
 
   async function addSourceFolder() {
     const path = await chooseMergeDirectory("Choose source dataset folder");
@@ -85,7 +73,7 @@ export function MergePage({ onReady }: Props) {
       showToast(opened.error || "Cannot open folder.", { variant: "error" });
       return;
     }
-    if (sources.some((source) => source.kind === "folder" && source.root === opened.root)) return;
+    if (sources.some((source) => source.kind === "folder" && sameWorkspacePath(source.root, opened.root!))) return;
     setSources((items) => [
       ...items,
       { kind: "folder", root: opened.root!, name: opened.name || baseName(opened.root!) }
@@ -93,21 +81,27 @@ export function MergePage({ onReady }: Props) {
     setLog(`Added source folder: ${opened.root}`);
   }
 
-  async function addZipFile(file: File) {
-    if (!isZipFile(file)) {
-      showToast(`${file.name} is not a ZIP file.`, { variant: "error" });
+  async function addZipFiles(files: File[]) {
+    if (running) return;
+    const archives = files.filter(isZipFile);
+    if (!archives.length) {
+      setLog("Drop ZIP files onto the dashed box, or use Add Folder.");
       return;
     }
-    const buffer = await readFileArrayBuffer(file);
-    if (
-      sources.some(
-        (source) =>
-          source.kind === "zip" && source.name === file.name && source.buffer.byteLength === buffer.byteLength
-      )
-    )
-      return;
-    setSources((items) => [...items, { kind: "zip", name: file.name, buffer }]);
-    setLog(`Added ZIP: ${file.name}`);
+    const additions: MergeSource[] = [];
+    for (const file of archives) {
+      if ([...sources, ...additions].some((source) =>
+        source.kind === "zip" && source.name === file.name && source.buffer.byteLength === file.size
+      )) continue;
+      try {
+        const buffer = await readFileArrayBuffer(file);
+        additions.push({ kind: "zip", name: file.name, buffer });
+      } catch (error) {
+        showError(error);
+      }
+    }
+    setSources((current) => [...current, ...additions]);
+    setLog(`Added ${additions.length} ZIP file(s). Skipped ${files.length - additions.length}.`);
   }
 
   async function chooseTarget() {
@@ -118,8 +112,7 @@ export function MergePage({ onReady }: Props) {
       showToast(opened.error || "Cannot open folder.", { variant: "error" });
       return;
     }
-    setTargetRoot(opened.root);
-    setTargetExplicit(true);
+    setManualTarget(opened.root);
     setStatus(opened.name || baseName(opened.root));
   }
 
@@ -132,7 +125,7 @@ export function MergePage({ onReady }: Props) {
       showToast("Add sources and choose a target first.", { variant: "error" });
       return;
     }
-    if (sources.some((source) => source.kind === "folder" && source.root === targetRoot)) {
+    if (sources.some((source) => source.kind === "folder" && sameWorkspacePath(source.root, targetRoot))) {
       showToast("Target cannot also be a source.", { variant: "error" });
       return;
     }
@@ -155,7 +148,8 @@ export function MergePage({ onReady }: Props) {
             onLog: setLog
           });
           setStatus(result.summary);
-          showToast("Merge finished.");
+          if (result.stats.failed) showToast(result.summary, { variant: "error" });
+          else showToast(result.summary);
         } catch (err) {
           const message = errMessage(err);
           setStatus(message);
@@ -201,18 +195,7 @@ export function MergePage({ onReady }: Props) {
   function onDrop(event: React.DragEvent) {
     event.preventDefault();
     event.currentTarget.classList.remove("drop-hover");
-    const files = [...event.dataTransfer.files];
-    let added = 0;
-    for (const file of files) {
-      if (isZipFile(file)) {
-        void addZipFile(file)
-          .then(() => {
-            added += 1;
-          })
-          .catch(showError);
-      }
-    }
-    if (!added) setLog("Drop ZIP files onto the dashed box, or use Add Folder.");
+    void addZipFiles([...event.dataTransfer.files]);
   }
 
   return (
@@ -232,7 +215,7 @@ export function MergePage({ onReady }: Props) {
             onDragLeave={(e) => e.currentTarget.classList.remove("drop-hover")}
             onDrop={onDrop}
           >
-            Drop dataset folders or ZIP files here.
+            Drop ZIP files here or use Add Folder.
           </div>
           <div className="row" style={{ marginTop: 12 }}>
             <button
@@ -246,7 +229,7 @@ export function MergePage({ onReady }: Props) {
             <button
               className="primary"
               type="button"
-              onClick={() => void addSourceFolder()}
+              onClick={() => void addSourceFolder().catch(showError)}
               disabled={running}
             >
               Add Folder
@@ -266,14 +249,15 @@ export function MergePage({ onReady }: Props) {
             hidden
             onChange={(e) => {
               const files = [...(e.target.files || [])];
-              for (const file of files) void addZipFile(file).catch(showError);
+              void addZipFiles(files);
               e.target.value = "";
             }}
           />
           <div className="merge-list">
             {sources.length ? (
               sources.map((source, index) => (
-                <div className="merge-source" key={`${source.kind}-${source.name}-${index}`}>
+                <div className="merge-source" key={`${source.kind}-${source.name}-${index}`}
+                  data-explorer-path={source.kind === "folder" ? source.root : undefined}>
                   <span>{source.name}</span>
                   <button type="button" onClick={() => removeSource(index)} disabled={running}>
                     Remove
@@ -290,7 +274,7 @@ export function MergePage({ onReady }: Props) {
       <section className="panel">
         <div className="panel-header">
           <span>Merge Output</span>
-          <span className="status">{targetRoot || status}</span>
+          <span className="status" data-explorer-path={targetRoot || undefined}>{targetRoot || status}</span>
         </div>
         <div className="panel-body">
           <div className="segmented merge-task-segmented">
@@ -300,10 +284,7 @@ export function MergePage({ onReady }: Props) {
                 name="mergeTask"
                 value="detect"
                 checked={task === "detect"}
-                onChange={() => {
-                  setTask("detect");
-                  void syncTarget(workspaceRoot, "detect", targetExplicit);
-                }}
+                onChange={() => setTask("detect")}
                 disabled={running}
               />
               Detect
@@ -314,10 +295,7 @@ export function MergePage({ onReady }: Props) {
                 name="mergeTask"
                 value="classify"
                 checked={task === "classify"}
-                onChange={() => {
-                  setTask("classify");
-                  void syncTarget(workspaceRoot, "classify", targetExplicit);
-                }}
+                onChange={() => setTask("classify")}
                 disabled={running}
               />
               Classify
@@ -329,12 +307,14 @@ export function MergePage({ onReady }: Props) {
             browseLabel="Target Folder"
             disabled={running}
             readOnly={false}
-            onChange={(value) => {
-              setTargetRoot(value);
-              setTargetExplicit(true);
-            }}
-            onBrowse={() => void chooseTarget()}
+            onChange={setManualTarget}
+            onBrowse={() => void chooseTarget().catch(showError)}
           />
+          {manualTarget !== null && automaticTarget ? (
+            <button type="button" disabled={running} onClick={() => setManualTarget(null)}>
+              Use workspace {task} folder
+            </button>
+          ) : null}
           <div className="row merge-actions-row">
             <button
               className="primary"

@@ -150,7 +150,7 @@ function safeDownloadName(name: string) {
   );
 }
 
-export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPageProps) {
+export function UiOrchestratorPage({ active = true, workspaceRoot, onReady }: UiOrchestratorPageProps) {
   const [doc, setDoc] = useState<UiOrchestrationDoc>(newDocument);
   const [temporalDoc, setTemporalDoc] = useState<UiOrchestrationDocV2>(
     coffeeV2Json as unknown as UiOrchestrationDocV2
@@ -179,6 +179,7 @@ export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPag
   const [canvasDrag, setCanvasDrag] = useState<CanvasDrag | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const predictionRevision = useRef(0);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const displayRef = useRef<DisplayRect | null>(null);
 
@@ -224,7 +225,9 @@ export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPag
 
   useEffect(() => {
     let cancelled = false;
-    if (!workspaceRoot.trim()) return;
+    if (!active || !workspaceRoot.trim()) return;
+    setDetectClasses([]);
+    setClfClasses([]);
     void Promise.all([api.loadLabelClasses(workspaceRoot), api.getWorkspaceClassNames(workspaceRoot)])
       .then(([detect, clf]) => {
         if (cancelled) return;
@@ -237,7 +240,14 @@ export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPag
     return () => {
       cancelled = true;
     };
-  }, [workspaceRoot]);
+  }, [active, workspaceRoot]);
+
+  useEffect(() => {
+    predictionRevision.current += 1;
+    setPredicting(false);
+    setPredictions(null);
+    setDecision(null);
+  }, [imageRevision, detModelPath, clfModelPath, workspaceRoot]);
 
   const updateCurrentPage = useCallback(
     (update: (page: Page) => Page) => {
@@ -389,26 +399,28 @@ export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPag
     }
   }, [canvasBoxes, canvasClasses, canvasDrag, decision, predictions, selectedCanvasIndex]);
 
+  const paint = useRef(drawCanvas);
+  const canvasVisible = active && mode !== "temporal";
+  useEffect(() => { paint.current = drawCanvas; }, [drawCanvas]);
+
+  // Keep resize observation stable through drags. Temporal mode unmounts the canvas.
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || !canvasVisible) return;
     const resize = () => {
       resizeCanvasToParent(canvas);
-      drawCanvas();
+      paint.current();
     };
-    resize();
     const observer = new ResizeObserver(resize);
     if (canvas.parentElement) observer.observe(canvas.parentElement);
-    window.addEventListener("resize", resize);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", resize);
-    };
-  }, [drawCanvas]);
+    return () => observer.disconnect();
+  }, [canvasVisible]);
 
   useEffect(() => {
-    drawCanvas();
-  }, [drawCanvas, imageRevision]);
+    if (!canvasVisible) return;
+    const frame = requestAnimationFrame(drawCanvas);
+    return () => cancelAnimationFrame(frame);
+  }, [drawCanvas, imageRevision, canvasVisible]);
 
   async function chooseReferenceImage() {
     try {
@@ -450,6 +462,7 @@ export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPag
       setStatus("Choose a detector and/or classifier model first.");
       return;
     }
+    const revision = ++predictionRevision.current;
     setPredicting(true);
     setStatus("Running predictions on the reference frame…");
     try {
@@ -459,15 +472,17 @@ export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPag
         clfModelPath || null,
         { confidence: 0.25 }
       );
+      if (revision !== predictionRevision.current) return;
+      setDecision(null);
       setPredictions(result);
       const clfText = result.clf.label
         ? `CLF ${result.clf.label} ${(result.clf.conf * 100).toFixed(0)}%`
         : "no CLF";
       setStatus(`Predictions ready: ${result.det.length} detections · ${clfText}.`);
     } catch (error) {
-      setStatus(`Prediction failed: ${errMessage(error)}`);
+      if (revision === predictionRevision.current) setStatus(`Prediction failed: ${errMessage(error)}`);
     } finally {
-      setPredicting(false);
+      if (revision === predictionRevision.current) setPredicting(false);
     }
   }
 
@@ -980,9 +995,9 @@ export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPag
                 <button type="button" className="primary" onClick={() => void chooseReferenceImage()}>
                   Choose reference image
                 </button>
-                <span>{imageName || "No reference image loaded"}</span>
+                <span data-explorer-path={imagePath || undefined}>{imageName || "No reference image loaded"}</span>
               </div>
-              <div className="uio-canvas-stage">
+              <div className="uio-canvas-stage" data-explorer-path={imagePath || undefined}>
                 <canvas
                   ref={canvasRef}
                   aria-label="UI element reference box editor"
@@ -1012,13 +1027,13 @@ export function UiOrchestratorPage({ workspaceRoot, onReady }: UiOrchestratorPag
                   <button type="button" onClick={() => void chooseModel("det")}>
                     Detector .pt
                   </button>
-                  <span title={detModelPath}>{detModelPath ? basename(detModelPath) : "none"}</span>
+                  <span title={detModelPath} data-explorer-path={detModelPath || undefined}>{detModelPath ? basename(detModelPath) : "none"}</span>
                 </div>
                 <div className="uio-model-row">
                   <button type="button" onClick={() => void chooseModel("clf")}>
                     Classifier .pt
                   </button>
-                  <span title={clfModelPath}>{clfModelPath ? basename(clfModelPath) : "none"}</span>
+                  <span title={clfModelPath} data-explorer-path={clfModelPath || undefined}>{clfModelPath ? basename(clfModelPath) : "none"}</span>
                 </div>
                 {predictions ? (
                   <div className="uio-predictions">

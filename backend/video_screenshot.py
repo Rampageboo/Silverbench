@@ -147,6 +147,15 @@ def _trim_frame_disk_cache() -> None:
         return
 
 
+def close_video_previews() -> None:
+    """Release decoder handles before the workspace or its media are moved on Windows."""
+    with _CAPTURE_LOCK:
+        while _CAPTURE_CACHE:
+            _, capture = _CAPTURE_CACHE.popitem()
+            capture.release()
+        _FRAME_BYTES_CACHE.clear()
+
+
 def _cached_capture(path: Path) -> cv2.VideoCapture:
     source, mtime_ns, size = _source_token(path)
     key = f"{source}|{mtime_ns}|{size}"
@@ -159,6 +168,7 @@ def _cached_capture(path: Path) -> cv2.VideoCapture:
         _CAPTURE_CACHE.pop(key, None)
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
+        cap.release()
         raise ValueError(f"Cannot open video: {path}")
     _CAPTURE_CACHE[key] = cap
     while len(_CAPTURE_CACHE) > _MAX_CAPTURE_CACHE:
@@ -281,6 +291,7 @@ def capture_video_screenshots(
         raise ValueError("Batch interval must be greater than 0.")
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
+        cap.release()
         raise ValueError(f"Cannot open video: {path}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -292,39 +303,37 @@ def capture_video_screenshots(
     skipped = 0
     sequence = 0
     reference_signature = None
+    cancelled = cancel_event.is_set if cancel_event is not None else lambda: False
     threshold = None if similarity_threshold is None else max(0.0, min(1.0, float(similarity_threshold)))
     try:
         targets = capture_targets(segments, interval, fps, max_frame_index)
         target_index = 0
-        current_frame_index = -1
+        next_frame_index = -1
         max_sequential_gap = max(90, int(round(fps * 4)))
-        while target_index < len(targets):
-            if cancel_event is not None and cancel_event.is_set():
-                return {
-                    "video": str(path),
-                    "saved": len(saved),
-                    "processed": processed,
-                    "skipped": skipped,
-                    "files": saved,
-                    "errors": errors,
-                    "cancelled": True,
-                }
-            frame_index, seconds, segment_index = targets[target_index]
-            if current_frame_index < 0 or frame_index - current_frame_index > max_sequential_gap:
+        while target_index < len(targets) and not cancelled():
+            frame_index, seconds, _ = targets[target_index]
+            if next_frame_index < 0 or frame_index - next_frame_index > max_sequential_gap:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                current_frame_index = frame_index
-            while current_frame_index <= frame_index:
+                next_frame_index = frame_index
+            while next_frame_index <= frame_index and not cancelled():
                 ok, frame = cap.read()
                 if not ok:
                     errors.append(f"Cannot read frame at {seconds:.3f}s from {path.name}")
                     target_index += 1
+                    # A failed decode leaves the decoder position unknown. Seek the next target explicitly.
+                    next_frame_index = -1
                     break
-                if current_frame_index >= frame_index:
-                    while target_index < len(targets) and targets[target_index][0] <= current_frame_index:
+                next_frame_index += 1
+                if next_frame_index > frame_index:
+                    signature = _frame_signature(frame) if threshold is not None else None
+                    while (
+                        target_index < len(targets)
+                        and targets[target_index][0] < next_frame_index
+                        and not cancelled()
+                    ):
                         _, target_seconds, target_segment_index = targets[target_index]
                         processed += 1
                         detail = f"{path.name} @ {format_timestamp(target_seconds)}"
-                        signature = _frame_signature(frame) if threshold is not None else None
                         is_similar = (
                             threshold is not None
                             and reference_signature is not None
@@ -350,8 +359,6 @@ def capture_video_screenshots(
                                 progress_callback(True, detail)
                         target_index += 1
                     break
-                current_frame_index += 1
-            current_frame_index += 1
     finally:
         cap.release()
     return {
@@ -362,6 +369,7 @@ def capture_video_screenshots(
         "files": saved,
         "errors": errors,
         "targetCount": len(targets),
+        **({"cancelled": True} if target_index < len(targets) and cancelled() else {}),
     }
 
 
@@ -414,17 +422,11 @@ def capture_video_screenshot_jobs(
     total_skipped = 0
     results = []
     errors = []
+    cancelled = False
     for job in jobs:
         if cancel_event is not None and cancel_event.is_set():
-            return {
-                "saved": total_saved,
-                "processed": total_processed,
-                "skipped": total_skipped,
-                "videos": len(jobs),
-                "results": results,
-                "errors": errors,
-                "cancelled": True,
-            }
+            cancelled = True
+            break
         try:
             def on_frame(was_saved: bool, detail: str) -> None:
                 nonlocal total_saved, total_processed, total_skipped
@@ -450,6 +452,9 @@ def capture_video_screenshot_jobs(
             )
             results.append(result)
             errors.extend(result["errors"])
+            if result.get("cancelled"):
+                cancelled = True
+                break
         except Exception as error:
             errors.append(str(error))
             results.append({"video": str(job.get("path") or ""), "saved": 0, "files": [], "errors": [str(error)]})
@@ -460,6 +465,7 @@ def capture_video_screenshot_jobs(
         "videos": len(jobs),
         "results": results,
         "errors": errors,
+        **({"cancelled": True} if cancelled else {}),
     }
 
 

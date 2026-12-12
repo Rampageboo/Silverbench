@@ -91,10 +91,7 @@ class AnnotationTools:
         return self.bridge._workspace_ready(workspace_root)
 
     def _read_text(self, root: Path, relative: str) -> str:
-        try:
-            result = self.backend.call("readTextFile", [str(root), relative])
-        except BackendError:
-            return ""
+        result = self.backend.call("readTextFile", [str(root), relative])
         return result if isinstance(result, str) else json.dumps(result)
 
     def _write_text(self, root: Path, relative: str, text: str) -> None:
@@ -190,7 +187,8 @@ class AnnotationTools:
         root = self._root(workspace_root)
         name = self._check_media(root, filename)
         names = {c["id"]: c["name"] for c in detect_classes(self._classes(root))}
-        boxes = _parse_boxes(self._read_text(root, _label_path(name)))
+        snapshot = self.backend.call("readLabelFile", [str(root), name])
+        boxes = _parse_boxes(snapshot["text"])
         row = self._status_rows(root).get(name, {})
         return {
             "filename": name,
@@ -228,9 +226,10 @@ class AnnotationTools:
         root = self._root(workspace_root)
         name = self._check_media(root, filename)
         document = self._classes(root)
+        snapshot = self.backend.call("readLabelFile", [str(root), name])
         lines = []
         if mode == "append":
-            lines = [f"{c} {x:.6f} {y:.6f} {w:.6f} {h:.6f}" for c, x, y, w, h in _parse_boxes(self._read_text(root, _label_path(name)))]
+            lines = [f"{c} {x:.6f} {y:.6f} {w:.6f} {h:.6f}" for c, x, y, w, h in _parse_boxes(snapshot["text"])]
         for box in boxes:
             if "class" not in box:
                 raise ValueError("Each box needs a 'class' (detect class name, key or YOLO id).")
@@ -239,7 +238,7 @@ class AnnotationTools:
             if w <= 0 or h <= 0:
                 raise ValueError(f"Box {box} has no area after clamping to the image.")
             lines.append(f"{cls['id']} {x:.6f} {y:.6f} {w:.6f} {h:.6f}")
-        self._write_text(root, _label_path(name), "".join(f"{line}\n" for line in lines))
+        self.backend.call("writeLabelFile", [str(root), name, "".join(f"{line}\n" for line in lines), snapshot["version"]])
         update: dict[str, Any] = {"filename": name, "detect_enabled": True, "detect_junk": False}
         if mark_reviewed:
             update["reviewed"] = True

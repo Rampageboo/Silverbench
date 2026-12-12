@@ -24,6 +24,18 @@ describe("readTextFile", () => {
     await expect(readTextFile("D:\\Yolo\\ZZZ\\V1", "classes.txt")).resolves.toBe("0: object\n");
   });
 
+  it("requests missing-file handling only for optional reads", async () => {
+    mockApiCallResult("");
+    const root = "D:/Workspace";
+    const path = "labels/autolabel-runs.json";
+
+    await expect(readTextFile(root, path, { allowMissing: true })).resolves.toBe("");
+    await readTextFile(root, "classes.txt");
+
+    const requests = vi.mocked(fetch).mock.calls.map(([, request]) => JSON.parse(String(request?.body)));
+    expect(requests.map(({ args }) => args)).toEqual([[root, path, true], [root, "classes.txt"]]);
+  });
+
   it("serializes normalized JSON results back to text", async () => {
     mockApiCallResult({
       version: 1,

@@ -6,6 +6,13 @@ Local desktop workbench for visual datasets, annotation, motion capture, UI orch
 - Windows: double-click **RampageWorkbench.vbs** for silent startup, or run `run.bat` for diagnostics. `create-shortcut.vbs` creates the desktop shortcut.
 - Desktop frontend: React + Tauri in `apps/desktop`; local API: Python FastAPI in `backend_api`.
 - **Gallery** has a global backend independent of YOLO workspaces. It indexes image folders, reads generation metadata (ComfyUI workflows, A1111/Forge, NovelAI) and breaks it down; images without metadata go to a reverse queue for model tags and ComfyUI-made control maps.
+- **模型库 (Model Library)** indexes local and NAS model directories without starting Blender. Use **添加目录** to register a folder, then **重新扫描** after changing its files. The library reads embedded Blender previews and looks for nearby PNG, JPG or WebP covers. For example, put `chair.png` next to `chair.fbx` or `chair.blend`. A folder with one model can also use `preview.jpg` or `covers/preview.jpg`. Files without a preview keep their format icon. This is a thumbnail browser, with no live mesh rendering.
+
+Use **Ctrl+K** to find tools and settings across modules. Right-click a model, image, or video in a supported list or preview and choose **Open in File Explorer** to select the source file in Windows. Right-clicking an output directory opens that directory. Model favorites, tags, notes, and thumbnails live in the local app data folder. Removing a directory from the model library keeps the original files and annotations. An unavailable NAS directory retains its last successful index.
+
+In Gallery and LoRA, the right panel separates organization, prompts and details. Collapse the preview for more editing space and use **Ctrl+S** to save the current image. LoRA training preflight supports filtering by filename or issue, selecting the matching subset, and downloading the report. Video capture has separate export and workspace segment tabs.
+
+For a shared LoRA render drive, set `YWB_GALLERY_RENDER_ROOT` on each preparation computer to the local or UNC root that contains the per-character directories. Without this setting, select an output folder in the character dialog or use the regular workspace-relative render directory.
 
 Images stay local. Importing roots does not move or modify originals. App settings, the gallery database and cached previews live in this computer's app data (`%APPDATA%\RampageWorkbench`), never on a shared NAS. Existing files are not overwritten during export.
 

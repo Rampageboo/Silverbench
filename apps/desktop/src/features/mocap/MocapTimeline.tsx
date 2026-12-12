@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { memo, useRef } from "react";
 
 export type FrameRange = { first: number; last: number } | null;
 
@@ -29,6 +29,9 @@ type Props = {
   range: FrameRange;
   loop: boolean;
   marks: TimelineMarks;
+  previousFlagged: number | null;
+  nextFlagged: number | null;
+  canPlay: boolean;
   onSeek: (frame: number) => void;
   onTogglePlay: () => void;
   onSetRangeStart: () => void;
@@ -47,6 +50,9 @@ export function MocapTimeline({
   range,
   loop,
   marks,
+  previousFlagged,
+  nextFlagged,
+  canPlay,
   onSeek,
   onTogglePlay,
   onSetRangeStart,
@@ -62,6 +68,7 @@ export function MocapTimeline({
     const track = trackRef.current;
     if (!track) return;
     const rect = track.getBoundingClientRect();
+    if (!rect.width) return;
     onSeek(Math.round(Math.min(Math.max((clientX - rect.left) / rect.width, 0), 1) * last));
   }
 
@@ -84,7 +91,7 @@ export function MocapTimeline({
         >
           ◀
         </button>
-        <button type="button" className="mc-timeline__play ui-btn--sm" onClick={onTogglePlay} title="Space">
+        <button type="button" className="mc-timeline__play ui-btn--sm" onClick={onTogglePlay} disabled={!canPlay} title="Space">
           {playing ? "Pause" : "Play"}
         </button>
         <button type="button" className="ui-btn--sm" onClick={() => onSeek(frame + 1)} title="Next frame (→)">
@@ -97,6 +104,24 @@ export function MocapTimeline({
           title="Forward 10 frames (Shift+→)"
         >
           +10
+        </button>
+        <button
+          type="button"
+          className="ui-btn--sm"
+          disabled={previousFlagged === null}
+          onClick={() => previousFlagged !== null && onSeek(previousFlagged)}
+          title="Previous flagged frame (Alt+←)"
+        >
+          Previous flag
+        </button>
+        <button
+          type="button"
+          className="ui-btn--sm"
+          disabled={nextFlagged === null}
+          onClick={() => nextFlagged !== null && onSeek(nextFlagged)}
+          title="Next flagged frame (Alt+→)"
+        >
+          Next flag
         </button>
         <span className="mc-timeline__readout">
           Frame <strong>{frame}</strong> / {Math.max(frameCount - 1, 0)} · {time.toFixed(3)} s ·{" "}
@@ -133,7 +158,32 @@ export function MocapTimeline({
       <div
         className="mc-timeline__track"
         ref={trackRef}
+        role="slider"
+        tabIndex={0}
+        aria-label="Motion frame"
+        aria-valuemin={0}
+        aria-valuemax={Math.max(frameCount - 1, 0)}
+        aria-valuenow={frame}
+        onKeyDown={(event) => {
+          if (event.altKey || event.ctrlKey || event.metaKey) return;
+          const step = event.shiftKey ? 10 : 1;
+          const targets: Record<string, number> = {
+            ArrowLeft: frame - step,
+            ArrowDown: frame - step,
+            ArrowRight: frame + step,
+            ArrowUp: frame + step,
+            Home: 0,
+            End: frameCount - 1
+          };
+          const target = targets[event.key];
+          if (typeof target !== "number") return;
+          event.stopPropagation();
+          event.preventDefault();
+          onSeek(target);
+        }}
         onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          event.currentTarget.focus();
           event.currentTarget.setPointerCapture(event.pointerId);
           seekFromPointer(event.clientX);
         }}
@@ -154,34 +204,41 @@ export function MocapTimeline({
             style={{ left: percent(first), width: percent(last - first) }}
           />
         ))}
-        <MarkRow className="mc-mark--export" frames={marks.exportFrames ?? []} percent={percent} />
-        <MarkRow className="mc-mark--excluded" frames={marks.excluded ?? []} percent={percent} />
-        <MarkRow className="mc-mark--weighted" frames={marks.weighted ?? []} percent={percent} />
-        <MarkRow className="mc-mark--locked" frames={marks.locked ?? []} percent={percent} />
-        <MarkRow className="mc-mark--low" frames={marks.lowConfidence} percent={percent} />
-        <MarkRow className="mc-mark--inferred" frames={marks.inferred} percent={percent} />
-        <MarkRow className="mc-mark--issue" frames={marks.issues} percent={percent} />
-        <MarkRow className="mc-mark--key" frames={marks.keyframes ?? []} percent={percent} />
+        <MarkRow className="mc-mark--export" frames={marks.exportFrames} last={last} />
+        <MarkRow className="mc-mark--excluded" frames={marks.excluded} last={last} />
+        <MarkRow className="mc-mark--weighted" frames={marks.weighted} last={last} />
+        <MarkRow className="mc-mark--locked" frames={marks.locked} last={last} />
+        <MarkRow className="mc-mark--low" frames={marks.lowConfidence} last={last} />
+        <MarkRow className="mc-mark--inferred" frames={marks.inferred} last={last} />
+        <MarkRow className="mc-mark--issue" frames={marks.issues} last={last} />
+        <MarkRow className="mc-mark--key" frames={marks.keyframes} last={last} />
         <div className="mc-timeline__head" style={{ left: percent(frame) }} />
       </div>
     </div>
   );
 }
 
-function MarkRow({
+const MarkRow = memo(function MarkRow({
   className,
   frames,
-  percent
+  last
 }: {
   className: string;
-  frames: number[];
-  percent: (value: number) => string;
+  frames?: number[];
+  last: number;
 }) {
+  if (!frames?.length) return null;
+  // Use one real frame per visual bucket to bound the number of markers on long takes.
+  const marks = new Map<number, number>();
+  for (const frame of frames) {
+    const bucket = Math.round((frame / last) * 400);
+    if (!marks.has(bucket)) marks.set(bucket, frame);
+  }
   return (
     <>
-      {frames.map((value) => (
-        <span key={value} className={`mc-mark ${className}`} style={{ left: percent(value) }} />
+      {[...marks.values()].map((value) => (
+        <span key={value} className={`mc-mark ${className}`} style={{ left: `${(value / last) * 100}%` }} />
       ))}
     </>
   );
-}
+});

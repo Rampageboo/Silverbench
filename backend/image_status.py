@@ -51,13 +51,13 @@ _DEFAULT_TRUE_FIELDS = {"detect_export_enabled", "clf_export_enabled"}
 
 # Serializes read-modify-write per file: FastAPI runs sync endpoints in a threadpool.
 _LOCKS_GUARD = threading.Lock()
-_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS: dict[str, threading.RLock] = {}
 
 
-def _lock(path: Path) -> threading.Lock:
+def _lock(path: Path) -> threading.RLock:
     key = str(path.resolve())
     with _LOCKS_GUARD:
-        return _LOCKS.setdefault(key, threading.Lock())
+        return _LOCKS.setdefault(key, threading.RLock())
 
 
 def _truthy(value: Any) -> bool:

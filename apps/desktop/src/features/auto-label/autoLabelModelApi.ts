@@ -13,12 +13,8 @@ export async function readAutoLabelModelRegistry(workspaceRoot: string): Promise
   try {
     return await callJson<AutoLabelModelRegistry>("readAutoLabelModelRegistry", [workspaceRoot]);
   } catch {
-    try {
-      const text = await readTextFile(workspaceRoot, REGISTRY_REL_PATH);
-      return parseModelRegistry(text);
-    } catch {
-      return {};
-    }
+    const text = await readTextFile(workspaceRoot, REGISTRY_REL_PATH, { allowMissing: true });
+    return parseModelRegistry(text);
   }
 }
 

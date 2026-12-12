@@ -5,6 +5,9 @@ import { Dialog } from "./GalleryDialogs";
 import { galleryRequest, type LoraWorkspace } from "./galleryApi";
 import { errorText } from "./useGallery";
 
+type PartTraining = "toggle" | "on" | "off";
+type PartTags = Partial<Record<"tags_on" | "tags_off", string[]>>;
+
 type Setup = {
   rig: string;
   head: string;
@@ -17,6 +20,8 @@ type Setup = {
   landmarks: string;
   trigger: string;
   outfitTrigger?: string;
+  partTraining?: Record<string, PartTraining>;
+  partTags?: Record<string, PartTags>;
   toon: boolean;
 };
 
@@ -27,6 +32,11 @@ type Rig = {
   actions: number;
   overlays: number;
   suggested: Omit<Setup, "trigger" | "toon">;
+  aegisforge?: {
+    parts: Array<PartTags & { id: string; name_zh?: string; default: "shown" | "hidden"; train: PartTraining;
+      meshes: string[]; group?: string }>;
+    hidden_meshes: string[];
+  };
 };
 
 type Inspection = {
@@ -36,6 +46,8 @@ type Inspection = {
   setup?: Setup;
   confirmed?: boolean;
   toonAvailable?: boolean;
+  warning?: string | null;
+  outputFolder?: string | null;
 };
 
 type Result = {
@@ -75,11 +87,19 @@ const STORAGE = "silverbench.characterDataset";
 const jobPath = (id: string) => `/character-renders/jobs/${encodeURIComponent(id)}`;
 const getJob = (id: string) => galleryRequest<Job>(jobPath(id));
 
-function lastSession(): Session {
+function lastSession(workspace?: LoraWorkspace): Session {
+  const defaults = workspace ? {
+    roleFolder: workspace.resolved.roleFolder, outputFolder: workspace.resolved.render, model: workspace.resolved.model
+  } : { roleFolder: "", outputFolder: "" };
   try {
-    return { roleFolder: "", outputFolder: "", ...JSON.parse(window.localStorage.getItem(STORAGE) || "{}") };
+    if (workspace) {
+      const jobId = window.localStorage.getItem(`${STORAGE}.job.${workspace.folder}.${workspace.revision}`);
+      return { ...defaults, jobId: jobId || undefined };
+    }
+    const saved: Session = { ...defaults, ...JSON.parse(window.localStorage.getItem(STORAGE) || "{}") };
+    return saved.jobId ? saved : { ...saved, outputFolder: "" };
   } catch {
-    return { roleFolder: "", outputFolder: "" };
+    return defaults;
   }
 }
 
@@ -92,18 +112,17 @@ export function CharacterDatasetDialog({
   onAdded: (rootId: string, count: number) => void;
   workspace?: LoraWorkspace;
 }) {
-  const [paths, setPaths] = useState<Session>(() => workspace ? {
-    roleFolder: workspace.resolved.roleFolder, outputFolder: workspace.resolved.render, model: workspace.resolved.model
-  } : lastSession());
+  const [paths, setPaths] = useState<Session>(() => lastSession(workspace));
   const [inspection, setInspection] = useState<Inspection>();
   const [setup, setSetup] = useState<Setup>();
   const [job, setJob] = useState<Job>();
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const finished = useRef<string>();
-  const initialJob = useRef(paths.jobId);
+  const [initialJob] = useState(paths.jobId);
   const running = job?.status === "running";
-  const locked = working || running;
+  const restoring = Boolean(paths.jobId && !job);
+  const locked = working || running || restoring;
   const p = job?.progress;
   const rig = inspection?.rigs?.find((item) => item.name === setup?.rig);
 
@@ -114,30 +133,45 @@ export function CharacterDatasetDialog({
     if (done.result?.rootId) onAdded(done.result.rootId, done.result.count);
   }, [onAdded]);
 
-  useEffect(() => {
-    const id = initialJob.current;
-    if (!id) return;
-    let mounted = true;
-    getJob(id).then((value) => { if (mounted) setJob(value); }).catch(() => {
-      if (mounted) setPaths((previous) => ({ ...previous, jobId: undefined }));
-    });
-    return () => { mounted = false; };
-  }, []);
+  const finishRef = useRef(finish);
+  useEffect(() => { finishRef.current = finish; }, [finish]);
 
   useEffect(() => {
-    try { if (!workspace) window.localStorage.setItem(STORAGE, JSON.stringify(paths)); }
+    if (!initialJob) return;
+    let mounted = true;
+    getJob(initialJob).then((value) => {
+      if (!mounted) return;
+      setJob(value);
+      if (workspace && value.status !== "running") finishRef.current(value);
+    }).catch(() => {
+      if (!mounted) return;
+      setPaths((previous) => ({ ...previous, jobId: undefined, outputFolder: workspace ? previous.outputFolder : "" }));
+      setError("无法读取上次任务，请核对输出目录后再继续。");
+    });
+    return () => { mounted = false; };
+  }, [initialJob, workspace]);
+
+  useEffect(() => {
+    try {
+      if (!workspace) window.localStorage.setItem(STORAGE, JSON.stringify(paths));
+      else {
+        const key = `${STORAGE}.job.${workspace.folder}.${workspace.revision}`;
+        if (paths.jobId && (running || restoring)) window.localStorage.setItem(key, paths.jobId);
+        else window.localStorage.removeItem(key);
+      }
+    }
     catch { /* preferences only */ }
-  }, [paths, workspace]);
+  }, [paths, workspace, running, restoring]);
 
   const onPollError = useCallback((reason: unknown) => setError(errorText(reason)), []);
   usePollingJob({ job, pollMs: 550, getJob, onUpdate: setJob, onError: onPollError, onTerminal: finish });
 
-  async function launch(model: string, profile: Setup) {
+  async function launch(model: string, profile: Setup, outputFolder = paths.outputFolder.trim()) {
     const next = await galleryRequest<Job>("/character-datasets/start", {
-      roleFolder: paths.roleFolder.trim(), outputFolder: paths.outputFolder.trim(), model, setup: profile,
-      workspaceFolder: workspace?.folder
+      roleFolder: paths.roleFolder.trim(), outputFolder, model, setup: profile,
+      workspaceFolder: workspace?.folder, workspaceRevision: workspace?.revision
     });
-    setPaths((previous) => ({ ...previous, model, jobId: next.id }));
+    setPaths((previous) => ({ ...previous, outputFolder, model, jobId: next.id }));
     setJob(next);
     if (next.status !== "running") finish(next);
   }
@@ -154,9 +188,16 @@ export function CharacterDatasetDialog({
           roleFolder: paths.roleFolder.trim(), model: paths.model || undefined
         });
         setInspection(found);
+        const outputFolder = paths.outputFolder.trim() || found.outputFolder || "";
+        if (outputFolder !== paths.outputFolder) {
+          setPaths((previous) => ({ ...previous, outputFolder }));
+        }
         setSetup(found.setup && workspace ? { ...found.setup, trigger: workspace.document.character.trigger,
           outfitTrigger: workspace.document.character.outfitTrigger } : found.setup);
-        if (found.confirmed && found.model && found.setup) await launch(found.model, found.setup);
+        const currentRig = found.rigs?.find((item) => item.name === found.setup?.rig);
+        if (outputFolder && found.confirmed && found.model && found.setup && !currentRig?.aegisforge && !found.warning) {
+          await launch(found.model, found.setup, outputFolder);
+        }
       }
     } catch (reason) {
       setError(errorText(reason));
@@ -177,7 +218,7 @@ export function CharacterDatasetDialog({
   }
 
   function chooseFolder(roleFolder: string) {
-    setPaths((previous) => ({ ...previous, roleFolder, model: undefined, jobId: undefined }));
+    setPaths((previous) => ({ ...previous, roleFolder, outputFolder: "", model: undefined, jobId: undefined }));
     setInspection(undefined);
     setSetup(undefined);
     setJob(undefined);
@@ -212,17 +253,17 @@ export function CharacterDatasetDialog({
           ) : null}
           <button type="button" className="ui-btn--solid" onClick={() => void submit()}
             disabled={locked || Boolean(workspace && workspace.machine.id !== workspace.assignment.prepare)
-              || !paths.roleFolder.trim() || !paths.outputFolder.trim()
+              || !paths.roleFolder.trim()
               || Boolean(inspection && !inspection.model && !paths.model)
-              || Boolean(inspection?.model && setup && (!setup.head || !setup.detail || !setup.trigger.trim()))}>
-            {working ? "正在读取角色包…" : startLabel}
+              || Boolean(inspection?.model && setup && (!paths.outputFolder.trim() || !setup.head || !setup.detail || !setup.trigger.trim()))}>
+            {restoring ? "正在恢复任务…" : working ? "正在读取角色包…" : startLabel}
           </button>
         </>
       }
     >
       {workspace ? <p>{workspace.document.name} · {workspace.document.version} · 前 {workspace.document.sampleActions} 个身体动作 · {workspace.assignment.prepare}</p> : null}
       <PathField label="角色文件夹" value={paths.roleFolder} onChange={chooseFolder} disabled={locked || Boolean(workspace)} />
-      <PathField label="输出文件夹" value={paths.outputFolder} disabled={locked || Boolean(workspace)}
+      <PathField label="输出文件夹" hint={inspection?.model && !paths.outputFolder.trim() ? "请选择独立的输出目录后再生成训练集。" : undefined} value={paths.outputFolder} disabled={locked || Boolean(workspace)}
         onChange={(outputFolder) => {
           setPaths((previous) => ({ ...previous, outputFolder, jobId: undefined }));
           setJob(undefined);
@@ -242,15 +283,17 @@ export function CharacterDatasetDialog({
         </label>
       ) : null}
 
+      {inspection?.warning ? <p role="status">{inspection.warning}</p> : null}
       {inspection?.model && setup && rig && !locked ? (
-        <details open={!inspection.confirmed || undefined}>
-          <summary>{inspection.model} · {rig.actions} 个身体动作 · {rig.overlays} 个叠加条目</summary>
+        <details open={!inspection.confirmed || Boolean(rig.aegisforge) || undefined}>
+          <summary data-explorer-path={`${paths.roleFolder}/${inspection.model}`}>{inspection.model} · {rig.actions} 个身体动作 · {rig.overlays} 个叠加条目</summary>
           <div className="gal-dataset-profile">
             <label className="gal-field">
               主骨架
               <select value={setup.rig} onChange={(event) => {
                 const picked = inspection.rigs?.find((item) => item.name === event.target.value);
-                if (picked) setSetup({ ...setup, ...picked.suggested });
+                if (picked) setSetup({ ...setup, ...picked.suggested, partTraining: picked.suggested.partTraining,
+                  partTags: inspection.setup?.rig === picked.name ? inspection.setup.partTags : undefined });
               }}>
                 {inspection.rigs?.map((item) => <option value={item.name} key={item.name}>{item.name}</option>)}
               </select>
@@ -268,7 +311,7 @@ export function CharacterDatasetDialog({
               <input value={setup.outfitTrigger ?? ""} spellCheck={false} disabled={Boolean(workspace)}
                 onChange={(event) => setSetup({ ...setup, outfitTrigger: event.target.value })} />
             </label>
-            {field("mask", "眼罩网格", rig.meshes, true)}
+            {!rig.aegisforge && field("mask", "眼罩网格", rig.meshes, true)}
             {field("eyes", "眼部网格", rig.meshes, true)}
             {field("landmarks", "双眼可见性参考网格", rig.meshes, true)}
             {field("faceMesh", "脸部材质网格", rig.meshes, true)}
@@ -277,6 +320,35 @@ export function CharacterDatasetDialog({
                 onChange={(event) => setSetup({ ...setup, toon: event.target.checked })} /> Toon
             </label>
           </div>
+          {rig.aegisforge?.parts.map((part) => (
+            <fieldset className="gal-dataset-profile" key={`${rig.name}/${part.id}`}>
+              <legend title={part.meshes.join(", ")}>
+                {part.name_zh || part.id} · 默认{part.default === "hidden" ? "隐藏" : "显示"}
+                {part.group ? ` · 互斥组 ${part.group}` : ""}
+              </legend>
+              <label className="gal-field">
+                训练出图
+                <select value={setup.partTraining?.[part.id] ?? part.train} onChange={(event) => setSetup({
+                  ...setup, partTraining: { ...setup.partTraining, [part.id]: event.target.value as PartTraining }
+                })}>
+                  <option value="toggle">成对出图</option>
+                  <option value="on">仅显示</option>
+                  <option value="off">仅隐藏</option>
+                </select>
+              </label>
+              {(["tags_on", "tags_off"] as const).map((state) => (
+                <label className="gal-field" key={state}>
+                  {state === "tags_on" ? "显示时标签" : "隐藏时标签"}（逗号分隔）
+                  <input spellCheck={false} defaultValue={(setup.partTags?.[part.id]?.[state] ?? part[state] ?? []).join(", ")}
+                    onChange={(event) => {
+                      const tags = event.target.value.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
+                      setSetup({ ...setup, partTags: { ...setup.partTags, [part.id]: { ...setup.partTags?.[part.id], [state]: tags } } });
+                    }} />
+                </label>
+              ))}
+            </fieldset>
+          ))}
+          {rig.aegisforge?.hidden_meshes.length ? <p>始终隐藏 · {rig.aegisforge.hidden_meshes.join("、")}</p> : null}
         </details>
       ) : null}
 

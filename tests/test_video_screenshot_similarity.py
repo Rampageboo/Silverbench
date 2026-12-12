@@ -1,12 +1,13 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 import cv2
 import numpy as np
 
-from backend.video_screenshot import capture_video_screenshots, frame_similarity
+from backend.video_screenshot import capture_video_screenshot_jobs, capture_video_screenshots, frame_similarity
 
 
 class FakeCapture:
@@ -34,7 +35,7 @@ class FakeCapture:
             return False, None
         frame = self.frames[self.index]
         self.index += 1
-        return True, frame.copy()
+        return (False, None) if frame is None else (True, frame.copy())
 
     def release(self):
         return None
@@ -147,6 +148,38 @@ class VideoFrameSimilarityTests(unittest.TestCase):
         self.assertEqual(result["saved"], 1)
         self.assertEqual(result["skipped"], 2)
         self.assertEqual(len(written), 1)
+
+
+    def test_failed_read_reseeks_before_labelling_the_next_frame(self):
+        frames = [np.full((3, 3, 3), n, dtype=np.uint8) for n in range(6)]
+        frames[1] = None
+        capture = FakeCapture(frames)
+        recorded = []
+        with TemporaryDirectory() as temp_dir, patch(
+            "backend.video_screenshot.cv2.VideoCapture", return_value=capture
+        ), patch(
+            "backend.video_screenshot.write_frame",
+            side_effect=lambda frame, directory, filename, _format: recorded.append(int(frame[0, 0, 0])) or directory / filename,
+        ):
+            result = capture_video_screenshots(
+                Path("sample.mp4"), Path(temp_dir), [{"start": 0, "end": 4, "interval": 2}], 1
+            )
+        self.assertEqual(recorded, [0, 4])
+        self.assertEqual(len(result["errors"]), 1)
+
+    def test_cancelling_the_last_video_preserves_its_partial_result(self):
+        frame = np.zeros((3, 3, 3), dtype=np.uint8)
+        cancel = Event()
+        with TemporaryDirectory() as temp_dir, patch(
+            "backend.video_screenshot.cv2.VideoCapture", return_value=FakeCapture([frame] * 3)
+        ):
+            result = capture_video_screenshot_jobs(
+                [{"path": "sample.mp4", "segments": [{"start": 0, "end": 2, "interval": 1}]}],
+                Path(temp_dir), 1, "", "png", lambda *_: cancel.set(), cancel,
+            )
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["saved"], 1)
+        self.assertTrue(result["results"][0]["cancelled"])
 
 
 if __name__ == "__main__":

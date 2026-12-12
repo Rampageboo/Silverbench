@@ -73,13 +73,10 @@ export async function loadImageProposals(
   imageKey: string
 ): Promise<ImageProposalManifest> {
   const path = imageProposalRelativePath(imageKey);
-  try {
-    const text = await readTextFile(workspaceRoot, path);
-    if (!text.trim()) return emptyProposalManifest(imageKey);
-    return normalizeImageProposalManifest(JSON.parse(text), imageKey);
-  } catch {
-    return emptyProposalManifest(imageKey);
-  }
+  const text = await readTextFile(workspaceRoot, path, { allowMissing: true });
+  return text.trim()
+    ? normalizeImageProposalManifest(JSON.parse(text), imageKey)
+    : emptyProposalManifest(imageKey);
 }
 
 export async function saveImageProposals(
@@ -98,4 +95,3 @@ export async function saveImageProposals(
 // ---------------------------------------------------------------------------
 // Mutations (load → mutate → save)
 // ---------------------------------------------------------------------------
-

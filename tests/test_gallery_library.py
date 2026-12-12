@@ -558,3 +558,47 @@ def test_concurrent_thumbnail_requests_decode_once_and_keep_asset_validation(lib
     (library.thumbnails / f"{orphan}.jpg").write_bytes(b"old cache")
     with pytest.raises(KeyError):
         library.thumbnail(orphan)
+
+
+
+def test_asset_selection_matches_filtered_order_across_pages(library, tmp_path):
+    folder = tmp_path / "gallery"
+    files = [
+        make_image(folder / "first.png", "red"),
+        make_image(folder / "middle.png", "blue"),
+        make_image(folder / "last.png", "green"),
+        make_image(folder / "outside.png", "white"),
+    ]
+    root = scan(library, folder)
+    first, middle, last, outside = [
+        hashlib.sha256(path.read_bytes()).hexdigest() for path in files
+    ]
+    with library.connection() as db:
+        for index, asset_id in enumerate((first, middle, last, outside)):
+            db.execute("UPDATE assets SET created_at=? WHERE id=?", (f"2026-01-0{index + 1}", asset_id))
+        db.execute("UPDATE paths SET missing=1 WHERE asset_id=?", (middle,))
+    for asset_id, rating in ((first, 2), (middle, 1), (last, 5)):
+        library.edit_asset(asset_id, {"rating": rating, "notes": "test gallery match"})
+
+    query = {"q": "test gallery mat", "root_id": root["id"]}
+    assert library.list_assets(**query, sort="oldest", offset=1, limit=1)["items"][0]["id"] == middle
+    assert library.asset_selection(**query, sort="rating") == {"ids": [last, first, middle], "missing": 0}
+    assert library.asset_selection(**query, online=False)["ids"] == [middle]
+    assert library.asset_selection(root_id=root["id"], sort="oldest", skip_offline=True) == {
+        "ids": [first, last, outside], "missing": 1,
+    }
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    shutil.copyfile(files[1], copies / "middle-copy.png")
+    scan(library, copies)
+    assert library.list_assets(**query, online=True)["total"] == 3
+    assert library.asset_selection(root_id=root["id"], sort="oldest", skip_offline=True) == {
+        "ids": [first, last, outside], "missing": 1,
+    }
+    assert library.asset_selection(
+        **query, sort="oldest", offset=1, length=2, first_id=middle, last_id=last,
+    ) == {"ids": [middle, last], "missing": 0}
+    with pytest.raises(GalleryError, match="order changed"):
+        library.asset_selection(
+            **query, sort="oldest", offset=0, length=2, first_id=middle, last_id=last,
+        )

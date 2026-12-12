@@ -15,6 +15,7 @@ class NativeActionRenderer:
     def __init__(self, config, source, visibility):
         self.scene = bpy.context.scene
         self.toon = None
+        self.iris_lids = {}
         self.rig = self.scene.objects.get(config["rig"])
         if self.rig is None or self.rig.type != "ARMATURE":
             raise ValueError(f"Character armature not found: {config['rig']}")
@@ -31,7 +32,10 @@ class NativeActionRenderer:
                 obj for obj in self.scene.objects if obj.type == "MESH"
                 and any(mod.type == "ARMATURE" and mod.object == self.rig for mod in obj.modifiers)
             )
-        excluded = set(config.get("exclude_meshes", []))
+        if config.get("declared_parts"):
+            subjects.extend(self.scene.objects[name] for name in visibility if name in self.scene.objects)
+        hidden = set(config.get("always_hidden", []))
+        excluded = set(config.get("exclude_meshes", [])) | hidden
         self.part_objects = {obj.name: obj for obj in subjects if obj.name in visibility}
         available = {obj.name for obj in subjects if obj.type == "MESH" and obj.name not in excluded}
         if missing := set(visibility) - available:
@@ -49,6 +53,10 @@ class NativeActionRenderer:
         for obj in self.scene.objects:
             if obj.type in {"MESH", "LIGHT"} and obj not in self.meshes:
                 obj.hide_render = True
+            if obj.type == "MESH" and obj.name in hidden:
+                obj.hide_set(True)
+        if iris_offset := config.get("iris_offset"):
+            self.configure_iris(iris_offset)
 
         action = bpy.data.actions.get(source["blender_action"])
         if action is None:
@@ -84,6 +92,34 @@ class NativeActionRenderer:
         self.scene.render.resolution_percentage = 100
         self.scene.render.image_settings.file_format = "PNG"
         self.scene.render.image_settings.color_mode = "RGBA"
+
+    def configure_iris(self, config):
+        part = self.scene.objects[config["mesh"]]
+        if part not in self.meshes:
+            raise ValueError("The iris mesh must be part of the visible character")
+        groups = [part.vertex_groups[name].index for name in config["groups"]]
+        vertices = [[v.index for v in part.data.vertices if any(g.group == group and g.weight >= .5 for g in v.groups)]
+                    for group in groups]
+        if sum(map(len, vertices)) != config["vertices"]:
+            raise ValueError("The expected iris vertices changed")
+        if part.data.users > 1:
+            part.data = part.data.copy()
+        # This prepared asset faces world -Y in its rest pose.
+        delta = part.matrix_world.inverted().to_3x3() @ Vector((0, -config["forwardMeters"], 0))
+        if not part.data.shape_keys:
+            part.shape_key_add(name="Basis", from_mix=False)
+        eyelids = self.scene.objects[config["eyelids"]].data.shape_keys.key_blocks
+        for side, indices in zip(("L", "R"), vertices):
+            depth = part.shape_key_add(name=f"SliverBench Iris Depth {side}", from_mix=False)
+            for index in indices:
+                depth.data[index].co += delta
+            closure = [eyelids["Eye_Close"], *(eyelids[f"Eye_Wink{style}_{side}"] for style in "ABC")]
+            self.iris_lids[depth.name] = (depth, closure)
+
+    def update_iris_depth(self):
+        for depth, closure in self.iris_lids.values():
+            closed = max(key.value for key in closure)
+            depth.value = 1.0 - min(1.0, max(0.0, closed))
 
     def link(self, name, data):
         obj = bpy.data.objects.new(name, data)
@@ -206,7 +242,7 @@ class NativeActionRenderer:
     def expression_state(self):
         return {
             obj.name: {key.name: float(key.value) for key in obj.data.shape_keys.key_blocks
-                       if key != obj.data.shape_keys.reference_key and key.value != 0}
+                       if key != obj.data.shape_keys.reference_key and key.value != 0 and key.name not in self.iris_lids}
             for obj in sorted(self.meshes, key=lambda mesh: mesh.name)
             if obj.data.shape_keys
         }
@@ -215,6 +251,7 @@ class NativeActionRenderer:
         if not self.frame_range[0] <= frame <= self.frame_range[1] + 1e-4:
             raise ValueError(f"Frame {frame} is outside Action range {self.frame_range}")
         self.scene.frame_set(frame)
+        self.update_iris_depth()
         bpy.context.view_layer.update()
         self.rng.seed(seed)
         yaw_offset = self.rng.uniform(*rule["yaw"])

@@ -27,7 +27,7 @@ export function parseLabels(text: string): LabelBox[] {
     const parts = line.trim().split(/\s+/);
     if (parts.length < 5) continue;
     const nums = parts.slice(0, 5).map(Number);
-    if (nums.some(Number.isNaN)) continue;
+    if (!nums.every(Number.isFinite)) continue;
     boxes.push({ classId: Math.trunc(nums[0]), x: nums[1], y: nums[2], w: nums[3], h: nums[4] });
   }
   return boxes;
@@ -97,7 +97,11 @@ export function labelPathFor(imagePath: string, filePaths: Set<string>, _dataset
   const parts = imagePath.split("/");
   const candidates: string[] = [];
   if (parts[0] === "images") {
-    candidates.push(["labels", ...parts.slice(1)].join("/").replace(/\.[^.]+$/, ".txt"));
+    const mirrored = ["labels", ...parts.slice(1)].join("/").replace(/\.[^.]+$/, ".txt");
+    // Split layouts use matching relative paths. Falling across splits or
+    // flattening nested paths can attach and overwrite another image's label.
+    if (parts.length > 2 && ["train", "val", "test"].includes(parts[1])) return mirrored;
+    candidates.push(mirrored);
   }
   candidates.push(`labels/train/${stem}.txt`, `labels/val/${stem}.txt`, `labels/${stem}.txt`, imagePath.replace(/\.[^.]+$/, ".txt"));
   const matched = candidates.find((path) => filePaths.has(path));

@@ -1,22 +1,19 @@
-﻿import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "../../api";
 import { errMessage } from "../../lib/errors";
+import { useConfirm } from "../../components/useConfirm";
 import { datasetPreviewImageUrl, invalidateDatasetImageUrl } from "../dataset-review/datasetAssets";
-import { loadMetadataMap } from "../image-pool/metadata";
-import type { MetadataRow } from "../image-pool/types";
 import {
   DEFAULT_DEDUP_IOU_THRESHOLD,
   materializeProposal as materializeProposalFn,
-  nextNeedsReviewIndex,
   predictionIou,
-  prevNeedsReviewIndex,
   proposalUsesArchivedDetectClass
 } from "../auto-label/proposalDomain";
-import type { ReviewQueueEntry } from "../auto-label/proposalDomain";
 import { imageProposalKey, loadImageProposals, saveImageProposals, type ImageProposalManifest } from "../auto-label/proposalApi";
 import type { DetectProposal } from "../video/videoAnnotationApi";
 import { buildClassIdByName, resolveAutoLabelClassId } from "./autoLabelClassMapping";
 import { loadEntryLabels, saveEntryLabels, type BoxLabelEntry } from "./boxLabelCore";
+import { registerLabelNavigationGuard } from "./labelNavigation";
 import type { KeyboardStepMultiplier } from "./boxLabelKeyboardShortcuts";
 import type { BoxLabelAutoLabelOptions, BoxLabelAutoLabelResult, BoxLabelViewProps } from "./boxLabelTypes";
 import { findNearestBoxIndex, loadCanvasImage, type BoxAdjustMode, type DragState, type ProposalShape } from "./geometry";
@@ -127,6 +124,7 @@ export function useBoxLabelEditor({
   disableProposals = false
 }: BoxLabelViewProps) {
   const boxesRef = useRef<api.LabelBox[]>([]);
+  const { confirm } = useConfirm();
   const selectedRef = useRef<number | null>(null);
   const classRef = useRef(0);
   const dragRef = useRef<DragState>(null);
@@ -176,7 +174,8 @@ export function useBoxLabelEditor({
   const [tracking, setTracking] = useState(false);
   const [keyboardStepMultiplier, setKeyboardStepMultiplier] = useState<KeyboardStepMultiplier>(1);
   const [imageVersion, setImageVersion] = useState(0);
-  const metadataRef = useRef<Map<string, MetadataRow>>(new Map());
+  const labelsReadyRef = useRef(false);
+  const savedBoxesRef = useRef("[]");
   const filename = entry?.basename || "";
   const mediaImagePath = filename ? `${mediaDir.replace(/^\/+|\/+$/g, "") || "media"}/${filename}` : "";
   const entryImagePath = entry?.imagePath ?? "";
@@ -198,6 +197,10 @@ export function useBoxLabelEditor({
 
   const persistEntryLabels = useCallback(
     async (target: BoxLabelEntry, nextBoxes: api.LabelBox[]) => {
+      if (target.basename === entryRef.current?.basename && !labelsReadyRef.current) {
+        throw new Error("Labels are not loaded. Retry loading before saving.");
+      }
+      if (target.basename === entryRef.current?.basename && JSON.stringify(nextBoxes) === savedBoxesRef.current) return nextBoxes;
       if (target.basename === entryRef.current?.basename) contentRevisionRef.current += 1;
       const savedBoxes = saveLabelsOverride
         ? await saveLabelsOverride(target, nextBoxes)
@@ -208,6 +211,7 @@ export function useBoxLabelEditor({
         ]);
       }
       onLabelsChanged(target.basename, savedBoxes);
+      if (target.basename === entryRef.current?.basename) savedBoxesRef.current = JSON.stringify(savedBoxes);
       return savedBoxes;
     },
     [datasetRoot, onLabelsChanged, saveLabelsOverride, workspaceRoot]
@@ -573,38 +577,6 @@ export function useBoxLabelEditor({
     [entry, persistProposals, proposalsRef, pushUndo, setStatus]
   );
 
-  const buildQueueEntries = useCallback((): ReviewQueueEntry[] => {
-    return entries.map((e, i) => ({
-      index: i,
-      key: e.basename,
-      hasProposals: false,
-      hasAutoBoxes: false,
-      isEmpty: false,
-      isReviewed: metadataRef.current.get(e.basename)?.reviewed ?? false,
-      isJunk: metadataRef.current.get(e.basename)?.detect_junk ?? false
-    }));
-  }, [entries]);
-
-  const nextNeedsReview = useCallback(() => {
-    const queueEntries = buildQueueEntries();
-    const idx = nextNeedsReviewIndex(queueEntries, currentIndex);
-    if (idx !== null) {
-      onNavigate(idx);
-    } else {
-      setStatus("All images reviewed — no unreviewed images remaining.");
-    }
-  }, [buildQueueEntries, currentIndex, onNavigate]);
-
-  const prevNeedsReview = useCallback(() => {
-    const queueEntries = buildQueueEntries();
-    const idx = prevNeedsReviewIndex(queueEntries, currentIndex);
-    if (idx !== null) {
-      onNavigate(idx);
-    } else {
-      setStatus("All images reviewed — no unreviewed images remaining.");
-    }
-  }, [buildQueueEntries, currentIndex, onNavigate]);
-
   const labelClasses = useBoxLabelClasses({
     datasetRoot,
     workspaceRoot,
@@ -730,6 +702,7 @@ export function useBoxLabelEditor({
 
   scheduleDrawRef.current = interaction.scheduleDraw;
   persistLabelsRef.current = interaction.persistLabels;
+  const saveCurrentLabels = interaction.save;
 
   useEffect(() => {
     selectedFilenamesRef.current = selectedFilenames;
@@ -773,18 +746,11 @@ export function useBoxLabelEditor({
     boxAdjustModeRef.current = labelClasses.boxAdjustMode;
   }, [labelClasses.boxAdjustMode]);
 
-  useEffect(() => {
-    loadMetadataMap(workspaceRoot)
-      .then((map) => {
-        metadataRef.current = map;
-      })
-      .catch(() => {});
-  }, [workspaceRoot]);
-
   // Reload labels when the active image or an external label source revision changes.
   useEffect(() => {
     let cancelled = false;
     async function load() {
+      labelsReadyRef.current = false;
       if (!datasetRoot || !entry) {
         setBoxes([]);
         return;
@@ -819,6 +785,8 @@ export function useBoxLabelEditor({
           return;
         }
         boxesRef.current = labelBoxes;
+        labelsReadyRef.current = true;
+        savedBoxesRef.current = JSON.stringify(labelBoxes);
         setBoxes(labelBoxes);
         const loadedProposals = proposalManifest?.proposals ?? [];
         ephemeralProposalIdsRef.current.clear();
@@ -859,12 +827,22 @@ export function useBoxLabelEditor({
     load();
     return () => {
       cancelled = true;
+      labelsReadyRef.current = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reload only when image path or explicit label source revision changes
   }, [datasetRoot, disableProposals, entryImagePath, imageUrlReloadKey, imageVersion, labelsReloadKey, loadLabelsOverride, videoUrlOverride, workspaceRoot]);
 
   useEffect(() => {
-    if (videoUrlOverride || reloadLabelsOnImageUrlChange || !datasetRoot || !entry || !imageUrlOverride) return;
+    if (saveLabelsOverride) return;
+    return registerLabelNavigationGuard(async () => {
+      if (!entryRef.current || JSON.stringify(boxesRef.current) === savedBoxesRef.current) return true;
+      return saveCurrentLabels();
+    });
+  }, [saveCurrentLabels, saveLabelsOverride]);
+
+  useEffect(() => {
+    if (videoUrlOverride || reloadLabelsOnImageUrlChange || !datasetRoot || !entry || !imageUrlOverride)
+      return;
     let cancelled = false;
     const requestId = nextPreviewImageRequestId(previewImageRequestRef.current);
     previewImageRequestRef.current = requestId;
@@ -1027,7 +1005,39 @@ export function useBoxLabelEditor({
     [interaction.imageRef]
   );
 
+  const confirmNoObjects = useCallback(async () => {
+    if (!workspaceRoot || !entry || saveLabelsOverride) return false;
+    const isCurrent = () => entryRef.current?.imagePath === entry.imagePath;
+    const isEmpty = () => labelsReadyRef.current && !boxesRef.current.length && !proposalsRef.current.length;
+    if (!isCurrent() || !isEmpty()) throw new Error("Load this image and resolve any boxes or proposals first.");
+    if (!(await confirm({
+      title: "Confirm No Objects",
+      message: `Mark "${entry.basename}" as reviewed with no detection objects? It can be exported as a negative training example.`,
+      confirmLabel: "Confirm no objects"
+    }))) return false;
+    if (!isCurrent() || !isEmpty()) throw new Error("The image or annotations changed. Check again before confirming.");
+    const saved = await api.readLabelFile(workspaceRoot, entry.basename);
+    if (!isCurrent() || !isEmpty()) throw new Error("The image or annotations changed. Check again before confirming.");
+    if (saved.text.trim()) throw new Error("A saved detection label already exists. Reload and review its boxes first.");
+    if (!saved.exists) await api.writeLabelFile(workspaceRoot, entry.basename, "", saved.version);
+    await api.upsertMetadataRows(workspaceRoot, [{ filename: entry.basename, reviewed: true, detect_enabled: true }]);
+    if (isCurrent()) {
+      setStatus("Confirmed as reviewed with no detection objects.");
+      setImageVersion((value) => value + 1);
+    }
+    return true;
+  }, [confirm, entry, saveLabelsOverride, setStatus, workspaceRoot]);
+
   return {
+    confirmNoObjects,
+    reloadLabels: () => setImageVersion((value) => value + 1),
+    retrySavingLabels: interaction.save,
+    discardUnsavedLabels: async () => {
+      if (await confirm({ title: "Discard unsaved labels", message: "Discard the unsaved label draft and reload the saved labels?", confirmLabel: "Discard", danger: true })) {
+        setImageVersion(value => value + 1);
+      }
+    },
+    labelsReady: labelsReadyRef.current,
     canvasRef: interaction.canvasRef,
     stageRef: interaction.stageRef,
     zoomCanvasRef: interaction.zoomCanvasRef,
@@ -1104,8 +1114,6 @@ export function useBoxLabelEditor({
     materializeProposal,
     rejectProposal,
     acceptAllProposals,
-    rejectAllProposals,
-    nextNeedsReview,
-    prevNeedsReview
+    rejectAllProposals
   };
 }

@@ -514,11 +514,11 @@ export function useImageAssign({ workspaceRoot, onReady, onScanUpdate }: UseImag
         const refreshed = await api.scanImagePool(root, { fast: false });
         setScan(refreshed);
         onScanUpdate?.(refreshed.newCount);
-        setLog(
-          result.errors?.length
-            ? `Export completed with errors:\n${result.errors.join("\n")}`
-            : `Exported to ${result.exportRoot || "exports/dataset"}: detect ${result.detectImages || 0}, clf ${result.clfImages || 0}, labels ${result.labelsPlaced || 0}.`
-        );
+        setLog([
+          `Exported to ${result.exportRoot || "exports/dataset"}: detect ${result.detectImages || 0}, clf ${result.clfImages || 0}, labels ${result.labelsPlaced || 0}.`,
+          ...(result.errors ?? []),
+          ...(result.warnings ?? [])
+        ].join("\n"));
       } finally {
         setAssigning(false);
         setBuildProgress((current) => ({ ...current, open: false }));

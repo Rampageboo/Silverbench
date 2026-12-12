@@ -3,6 +3,7 @@ import * as api from "../api";
 import { chooseDirectory } from "../lib/tauri";
 import { errMessage } from "../lib/errors";
 import { useToast } from "../components/useToast";
+import { beforeLabelNavigation } from "../features/box-label/labelNavigation";
 import { ALL_TOOLS, type ToolTab } from "../types/tools";
 import { readWorkspaceSessionLite, saveActiveTabSession } from "../features/image-pool/session";
 import {
@@ -32,9 +33,13 @@ function applySessionTab(
     setImageWorkspaceTabState(normalizeImageWorkspaceTab(tab));
     return;
   }
-  if (ALL_TOOLS.some((tool) => tool.tab === tab)) {
+  if (isWorkspaceTab(tab)) {
     setActiveTab(tab as ToolTab);
   }
+}
+
+function isWorkspaceTab(tab: string) {
+  return ALL_TOOLS.some((tool) => tool.tab === tab && !["home", "gallery", "models"].includes(tab) && !tab.startsWith("lora"));
 }
 
 export function WorkspaceProvider({
@@ -53,6 +58,7 @@ export function WorkspaceProvider({
   const [pendingFolder, setPendingFolder] = useState<PendingFolder | null>(null);
   const [activeTab, setActiveTabState] = useState<ToolTab>("home");
   const setActiveTab = useCallback(async (tab: ToolTab) => {
+    if (!(await beforeLabelNavigation())) return false;
     setActiveTabState(tab);
     return true;
   }, []);
@@ -81,20 +87,13 @@ export function WorkspaceProvider({
     setRecentWorkspaces(next.workspaces);
   }, []);
 
-  const setImageWorkspaceTab = useCallback(
-    (tab: ImageWorkspaceTab) => {
-      setImageWorkspaceTabState(tab);
-      if (workspaceRoot) {
-        saveActiveTabSession(workspaceRoot, tab).catch(() => {
-          // Session persistence is best-effort.
-        });
-      }
-    },
-    [workspaceRoot]
-  );
+  // The persistence effect below writes the final tab once, after navigation settles.
+  const setImageWorkspaceTab = setImageWorkspaceTabState;
 
   const adoptWorkspace = useCallback(
     async (next: api.WorkspacePayload, options?: { restoreTab?: boolean }) => {
+      if (!(await beforeLabelNavigation()))
+        throw new Error("Unsaved labels: retry saving before changing workspace.");
       setPendingFolder(null);
       setWorkspace(next);
       void refreshRecent();
@@ -106,7 +105,7 @@ export function WorkspaceProvider({
         // Tab restore is best-effort.
       }
     },
-    [refreshRecent]
+    [refreshRecent, setActiveTab]
   );
 
   const openFolder = useCallback(
@@ -142,8 +141,12 @@ export function WorkspaceProvider({
 
   const dismissPendingFolder = useCallback(() => setPendingFolder(null), []);
   const closeWorkspace = useCallback(() => {
-    setWorkspace(null);
-    setActiveTab("home");
+    void beforeLabelNavigation().then((allowed) => {
+      if (allowed) {
+        setWorkspace(null);
+        setActiveTabState("home");
+      }
+    });
   }, []);
   const clearPoolLabelFocus = useCallback(() => setPoolLabelFocusFilename(null), []);
 
@@ -192,7 +195,7 @@ export function WorkspaceProvider({
   }, [connected, initPhase, onStartupRestored]);
 
   useEffect(() => {
-    if (!workspaceRoot || initPhase !== "ready" || ["home", "gallery", "lora", "lora-labels", "lora-train"].includes(activeTab)) return;
+    if (!workspaceRoot || initPhase !== "ready" || !isWorkspaceTab(activeTab)) return;
     // Image-pool sub-tabs are saved by name ("yolo", "inbox") so restore reopens the same tool.
     const sessionTab = activeTab === "image-pool" ? imageWorkspaceTab : activeTab;
     saveActiveTabSession(workspaceRoot, sessionTab).catch(() => {
@@ -200,9 +203,13 @@ export function WorkspaceProvider({
     });
   }, [activeTab, imageWorkspaceTab, workspaceRoot, initPhase]);
 
-  const openBoxLabel = useCallback((item: api.ImagePoolItem) => {
-    setPoolLabelFocusFilename(item.filename);
-    setActiveTab("label");
+  const focusWorkspace = useRef(workspaceRoot);
+  focusWorkspace.current = workspaceRoot;
+  const openBoxLabel = useCallback(async (filename: string) => {
+    const root = focusWorkspace.current;
+    if (!root || !(await beforeLabelNavigation()) || focusWorkspace.current !== root) return;
+    setPoolLabelFocusFilename(filename);
+    setActiveTabState("label");
   }, []);
 
   const value = useMemo(
@@ -238,6 +245,7 @@ export function WorkspaceProvider({
       dismissPendingFolder,
       activeTab,
       imageWorkspaceTab,
+      setActiveTab,
       setImageWorkspaceTab,
       openBoxLabel,
       poolLabelFocusFilename,

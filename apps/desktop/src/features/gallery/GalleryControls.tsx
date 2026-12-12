@@ -75,7 +75,7 @@ export function GalleryControls({ assetId, refreshKey, onMessage }: Props) {
       {maps?.length ? (
         <div className="gal-controls">
           {maps.map((map) => (
-            <figure key={map.kind} className="gal-control">
+            <figure key={map.kind} className="gal-control" data-explorer-gallery={assetId} data-explorer-control={map.kind}>
               <a
                 href={galleryControlUrl(assetId, map.kind, map.createdAt)}
                 target="_blank"

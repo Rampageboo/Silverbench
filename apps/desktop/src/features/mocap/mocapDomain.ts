@@ -302,3 +302,21 @@ export function referenceFrameForViewTime(view: TakeView, seconds: number, refer
   }
   return best;
 }
+
+/** Stop once per flagged frame even if several review marks point to it. */
+export function reviewFrames(frameCount: number, ...groups: readonly number[][]) {
+  return [...new Set(groups.flat())]
+    .filter((frame) => Number.isInteger(frame) && frame >= 0 && frame < frameCount)
+    .sort((a, b) => a - b);
+}
+
+export function stepReviewFrame(frames: readonly number[], frame: number, direction: -1 | 1) {
+  let low = 0;
+  let high = frames.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (frames[middle] < frame || (direction === 1 && frames[middle] === frame)) low = middle + 1;
+    else high = middle;
+  }
+  return frames[direction === 1 ? low : low - 1] ?? null;
+}

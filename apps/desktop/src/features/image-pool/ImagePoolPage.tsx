@@ -12,11 +12,12 @@ import type { FilteredItem } from "./types";
 import "./imagePool.css";
 
 type ImagePoolPageProps = {
+  active?: boolean;
   onReady?: () => void;
   onStatusText?: (text: string) => void;
 };
 
-export function ImagePoolPage({ onReady, onStatusText }: ImagePoolPageProps) {
+export function ImagePoolPage({ active = true, onReady, onStatusText }: ImagePoolPageProps) {
   const { workspaceRoot, openBoxLabel, chooseWorkspaceFolder } = useWorkspace();
   const { setImagePoolNewCount } = useImagePoolBadge();
   const { showToast } = useToast();
@@ -29,19 +30,31 @@ export function ImagePoolPage({ onReady, onStatusText }: ImagePoolPageProps) {
     onReady,
     onScanUpdate: (scan) => setImagePoolNewCount(scan?.newCount ?? 0)
   });
-  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  const [preview, setPreview] = useState<{ root: string; filename: string } | null>(null);
+  const previewIndex = preview?.root === workspaceRoot
+    ? pool.items.findIndex((item) => item.filename === preview.filename)
+    : -1;
 
   useEffect(() => {
-    onStatusText?.(pool.statsText || pool.status || pool.error);
-  }, [onStatusText, pool.statsText, pool.status, pool.error]);
+    if (previewIndex < 0) setPreview(null);
+  }, [previewIndex]);
+
+  function showPreview(item: FilteredItem) {
+    setPreview({ root: workspaceRoot, filename: item.filename });
+  }
 
   useEffect(() => {
+    if (active) onStatusText?.(pool.statsText || pool.status || pool.error);
+  }, [active, onStatusText, pool.statsText, pool.status, pool.error]);
+
+  useEffect(() => {
+    if (!active) return;
     function onKeyDown(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName.toLowerCase();
       if (tag === "input" || tag === "textarea" || target?.isContentEditable) return;
       const key = event.key.toLowerCase();
-      if (previewIndex !== null) {
+      if (previewIndex >= 0) {
         if (key === "j" && !event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault();
           const item = pool.items[previewIndex];
@@ -61,7 +74,7 @@ export function ImagePoolPage({ onReady, onStatusText }: ImagePoolPageProps) {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pool, previewIndex]);
+  }, [active, pool, previewIndex]);
 
   const handleCardClick = useCallback(
     (event: React.MouseEvent, index: number, item: FilteredItem) => {
@@ -70,10 +83,10 @@ export function ImagePoolPage({ onReady, onStatusText }: ImagePoolPageProps) {
         return;
       }
       if (event.ctrlKey || event.metaKey) {
-        pool.toggleSelect(index, item.filename);
+        pool.toggleSelect(item.filename);
         return;
       }
-      pool.selectSingle(index, item.filename);
+      pool.selectSingle(item.filename);
     },
     [pool]
   );
@@ -82,7 +95,7 @@ export function ImagePoolPage({ onReady, onStatusText }: ImagePoolPageProps) {
     const filename = pool.selectedFilenames[0];
     if (!filename || !pool.scan) return;
     const item = pool.scan.files.find((entry) => entry.filename === filename);
-    if (item) openBoxLabel(item);
+    if (item) void openBoxLabel(item.filename);
   }, [pool.selectedFilenames, pool.scan, openBoxLabel]);
 
   const handleDeleteSingle = useCallback(
@@ -102,6 +115,9 @@ export function ImagePoolPage({ onReady, onStatusText }: ImagePoolPageProps) {
               status={pool.status}
               error={pool.error}
               filter={pool.filter}
+              query={pool.query}
+              visibleCount={pool.items.length}
+              onQueryChange={pool.changeQuery}
               junkScope={pool.junkScope}
               hideJunk={pool.hideJunk}
               pending={pool.pending}
@@ -138,7 +154,7 @@ export function ImagePoolPage({ onReady, onStatusText }: ImagePoolPageProps) {
               cardExtraClasses={pool.cardExtraClasses}
               junkLabelForFile={pool.junkLabelForFile}
               onCardClick={handleCardClick}
-              onCardDoubleClick={(index) => setPreviewIndex(index)}
+              onCardDoubleClick={(_index, item) => showPreview(item)}
               onScrollChange={pool.queueSessionSave}
               onViewportRestored={pool.clearRestoreViewport}
             />
@@ -154,14 +170,17 @@ export function ImagePoolPage({ onReady, onStatusText }: ImagePoolPageProps) {
         />
       </main>
       <ImagePoolPreview
-        open={previewIndex !== null}
+        open={active && previewIndex >= 0}
         workspaceRoot={workspaceRoot}
         items={pool.items}
         metadata={pool.metadata}
         junkScope={pool.junkScope}
-        index={previewIndex ?? 0}
-        onClose={() => setPreviewIndex(null)}
-        onIndexChange={setPreviewIndex}
+        index={Math.max(0, previewIndex)}
+        onClose={() => setPreview(null)}
+        onIndexChange={(index) => {
+          const item = pool.items[index];
+          if (item) showPreview(item);
+        }}
         onMarkJunk={(filename) => pool.markJunkFiles([filename])}
         onClearJunk={(filename) => pool.clearJunkFiles([filename])}
       />

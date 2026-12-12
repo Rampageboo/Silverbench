@@ -28,13 +28,14 @@ from backend.image_pool import scan_image_pool
 from backend.video_screenshot import frame_bytes
 from backend.workspace_layout import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, WorkspaceLayout, open_workspace
 from backend_api.dialogs import create_desktop_backend_service
+from backend_api.lifecycle import install_lifecycle_guard
 
 
 APP_DIR = Path(__file__).resolve().parent.parent
 # Scratch space for files picked outside any workspace; app settings sit next to it.
 SESSION_DIR = app_data_dir() / "scratch"
 # Bump when /health or /api/call routing changes so dev startup can restart stale backends.
-API_SCHEMA_VERSION = 30
+API_SCHEMA_VERSION = 42
 
 # Guards concurrent proxy transcodes for the same output file.
 _VIDEO_PROXY_LOCKS_GUARD = threading.Lock()
@@ -69,7 +70,9 @@ async def _lifespan(application: FastAPI):
     finally:
         from backend_api.gallery import close_library
         from backend.mocap.takes import cancel_all_captures, flush_all
+        from backend.video_screenshot import close_video_previews
 
+        close_video_previews()
         close_library()
         cancel_all_captures()
         flush_all()
@@ -78,15 +81,34 @@ async def _lifespan(application: FastAPI):
 app = FastAPI(title="Silverbench API", lifespan=_lifespan)
 from backend_api.gallery import router as gallery_router
 from backend_api.mocap import router as mocap_router
+from backend_api.explorer import router as explorer_router
+from backend_api.model_library import router as model_library_router
 
 app.include_router(gallery_router)
 app.include_router(mocap_router)
+app.include_router(explorer_router)
+app.include_router(model_library_router)
 service = create_desktop_backend_service(APP_DIR, SESSION_DIR, app_data_dir())
 from backend.ai_review import AiReviewService
 from backend_api.ai_review import create_router as create_ai_review_router
 
 app.include_router(create_ai_review_router(AiReviewService(app_data_dir()), service.path_access.require_path))
 
+def _desktop_stop_blockers() -> list[str]:
+    from backend.mocap.takes import has_shutdown_work
+    from backend_api import gallery, training_runner
+
+    blockers = service.shutdown_blockers()
+    if training_runner.get_status()["running"]:
+        blockers.append("YOLO training or model export is still running.")
+    if has_shutdown_work():
+        blockers.append("Motion capture or a motion edit is still being written.")
+    if gallery.has_active_jobs():
+        blockers.append("The gallery has running or queued work.")
+    return blockers
+
+
+install_lifecycle_guard(app, _desktop_stop_blockers)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -100,7 +122,7 @@ app.add_middleware(
         "https://tauri.localhost",
     ],
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -209,39 +231,41 @@ def image_pool(workspaceRoot: str = Query(min_length=1), fast: bool = True) -> J
 
 @app.get("/api/images/thumb")
 def image_thumb(
+    request: Request,
     workspaceRoot: str = Query(min_length=1),
     filename: str = Query(min_length=1),
     size: int = Query(default=180, ge=32, le=512),
-) -> StreamingResponse:
+) -> Response:
     layout = _workspace_layout_for_http(workspaceRoot)
     path = _media_image(layout, filename)
-    cache_path = _thumb_cache_path(layout, path, size=size, quality=78)
-    return _jpeg_response(path, max_edge=size, quality=78, cache_path=cache_path)
+    return _jpeg_response(request, path, max_edge=size, quality=78, cache_dir=layout.path("thumbs"))
 
 
 @app.get("/api/images/preview")
 def image_preview(
+    request: Request,
     workspaceRoot: str = Query(min_length=1),
     filename: str = Query(min_length=1),
     maxEdge: int = Query(default=1600, ge=128, le=4096),
-) -> StreamingResponse:
+) -> Response:
     path = _media_image(_workspace_layout_for_http(workspaceRoot), filename)
-    return _jpeg_response(path, max_edge=maxEdge, quality=86)
+    return _jpeg_response(request, path, max_edge=maxEdge, quality=86)
 
 
 @app.get("/api/files/preview")
 def file_preview(
+    request: Request,
     workspaceRoot: str = Query(min_length=1),
     relativePath: str = Query(min_length=1),
     maxEdge: int = Query(default=1280, ge=128, le=4096),
     quality: int = Query(default=60, ge=35, le=95),
-) -> StreamingResponse:
+) -> Response:
     layout = _workspace_layout_for_http(workspaceRoot)
     path = (layout.root / relativePath).resolve()
     _ensure_workspace_child(layout.root, path)
     if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
         raise HTTPException(status_code=404, detail=f"Image not found: {relativePath}")
-    return _jpeg_response(path, max_edge=maxEdge, quality=quality)
+    return _jpeg_response(request, path, max_edge=maxEdge, quality=quality)
 
 
 @app.get("/api/video/frame")
@@ -518,10 +542,6 @@ def _media_image(layout: WorkspaceLayout, filename: str) -> Path:
     return path
 
 
-def _thumb_cache_path(layout: WorkspaceLayout, source_path: Path, *, size: int, quality: int) -> Path:
-    return layout.path("thumbs") / f"{_cache_name(source_path, f'{int(size)}|{int(quality)}')}.jpg"
-
-
 def _ensure_workspace_child(workspace_root: Path, path: Path) -> None:
     root = workspace_root.resolve()
     resolved = path.resolve()
@@ -529,14 +549,31 @@ def _ensure_workspace_child(workspace_root: Path, path: Path) -> None:
         raise HTTPException(status_code=403, detail="Path escapes workspace.")
 
 
-def _jpeg_response(path: Path, *, max_edge: int, quality: int, cache_path: Path | None = None) -> StreamingResponse:
+def _jpeg_response(request: Request, path: Path, *, max_edge: int, quality: int,
+                   cache_dir: Path | None = None) -> Response:
+    # URLs name mutable local files. Ask the browser to revalidate, without
+    # reading or re-encoding the image when the source revision is unchanged.
+    try:
+        stat = path.stat()
+    except OSError as error:
+        raise HTTPException(status_code=404, detail="Image is no longer available.") from error
+    revision = (f"jpeg1:{path}:{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}:{stat.st_ino}"
+                f":{max_edge}:{quality}")
+    digest = hashlib.blake2s(revision.encode(), digest_size=16).hexdigest()
+    tag = f'"{digest}"'
+    headers = {"Cache-Control": "private, no-cache", "ETag": f"W/{tag}"}
+    validators = {item.strip().removeprefix("W/") for item in request.headers.get("if-none-match", "").split(",")}
+    if tag in validators or "*" in validators:
+        return Response(status_code=304, headers=headers)
+
+    cache_path = cache_dir / f"{digest}.jpg" if cache_dir is not None else None
     if cache_path is not None:
         try:
             if cache_path.is_file():
                 return StreamingResponse(
                     BytesIO(cache_path.read_bytes()),
                     media_type="image/jpeg",
-                    headers={"Cache-Control": "public, max-age=3600"},
+                    headers=headers,
                 )
         except OSError:
             cache_path = None
@@ -566,7 +603,7 @@ def _jpeg_response(path: Path, *, max_edge: int, quality: int, cache_path: Path 
     return StreamingResponse(
         BytesIO(payload),
         media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=3600"},
+        headers=headers,
     )
 
 
@@ -611,5 +648,3 @@ def _error_response(status_code: int, method: str, message: str, *, error_type: 
             },
         },
     )
-
-

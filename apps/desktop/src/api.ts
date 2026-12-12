@@ -4,9 +4,11 @@ import type { Predictions, UiOrchestrationDoc } from "./features/ui-orchestrator
 import type { UiOrchestrationDocV2 } from "./features/ui-orchestrator/schemaV2";
 
 export const API_BASE_URL = backendBaseUrl();
-export const REQUIRED_API_SCHEMA_VERSION = 30;
+export const REQUIRED_API_SCHEMA_VERSION = 42;
 
 export type BackendMethod =
+  | "readLabelFile"
+  | "writeLabelFile"
   | "markImagePoolSeen"
   | "deletePoolImageCompletely"
   | "findImagePoolDuplicates"
@@ -33,6 +35,8 @@ export type BackendMethod =
   | "writeTextFile"
   | "readLabelTextsBatch"
   | "listWorkspaceFiles"
+  | "previewImageDetectionExport"
+  | "getDefaultDatasetExport"
   | "startExportDataset"
   | "getBuildJob"
   | "importMediaFiles"
@@ -193,17 +197,21 @@ export type BackendHealth = {
   apiSchemaVersion?: number;
 };
 
-export async function health() {
+export async function health(signal?: AbortSignal) {
   const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), 2500);
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  const timer = globalThis.setTimeout(abort, 2500);
   try {
     const response = await fetch(`${API_BASE_URL}/health`, {
       cache: "no-store",
       signal: controller.signal
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return response.json() as Promise<BackendHealth>;
+    return (await response.json()) as BackendHealth;
   } finally {
+    signal?.removeEventListener("abort", abort);
     globalThis.clearTimeout(timer);
   }
 }
@@ -410,12 +418,20 @@ export async function findImagePoolDuplicates(workspaceRoot: string) {
   return callJson<unknown>("findImagePoolDuplicates", [workspaceRoot]);
 }
 
-export async function clearImagePoolDuplicates(workspaceRoot: string) {
+export async function clearImagePoolDuplicates(workspaceRoot: string, planId: string) {
   return callJson<{
     removedCount?: number;
     failed?: unknown[];
     plan?: { remove?: string[] }[];
-  }>("clearImagePoolDuplicates", [workspaceRoot]);
+  }>("clearImagePoolDuplicates", [workspaceRoot, planId]);
+}
+
+export type LabelFileSnapshot = { exists: boolean; text: string; version: string | null };
+export function readLabelFile(root: string, filename: string) {
+  return callJson<LabelFileSnapshot>("readLabelFile", [root, filename]);
+}
+export function writeLabelFile(root: string, filename: string, text: string, version: string | null) {
+  return callJson<LabelFileSnapshot>("writeLabelFile", [root, filename, text, version]);
 }
 
 export async function ensureImagePoolBackup(workspaceRoot: string, imagePath: string) {
@@ -700,7 +716,9 @@ export async function appSettings() {
 }
 
 export async function writeAppSettings(
-  settings: Partial<Pick<AppSettings, "lastWorkspace" | "workspaces" | "startupOverlayMode" | "sidebarCollapsed">>
+  settings: Partial<
+    Pick<AppSettings, "lastWorkspace" | "workspaces" | "startupOverlayMode" | "sidebarCollapsed">
+  >
 ) {
   const response = await fetch(`${API_BASE_URL}/api/app-settings`, {
     method: "POST",
@@ -752,7 +770,10 @@ export async function openWorkspace(workspaceRoot: string) {
 
 /** Turn a new, empty or plain folder into a workspace (optionally with its classes.json document). */
 export async function createWorkspace(folder: string, classes?: unknown) {
-  return callJson<WorkspacePayload>("createWorkspace", classes ? [folder, JSON.stringify(classes)] : [folder]);
+  return callJson<WorkspacePayload>(
+    "createWorkspace",
+    classes ? [folder, JSON.stringify(classes)] : [folder]
+  );
 }
 
 export async function planWorkspaceMigration(root: string) {
@@ -760,7 +781,10 @@ export async function planWorkspaceMigration(root: string) {
 }
 
 export async function migrateWorkspace(root: string) {
-  return callJson<{ ok: true; root: string; steps: number; workspace: WorkspacePayload }>("migrateWorkspace", [root]);
+  return callJson<{ ok: true; root: string; steps: number; workspace: WorkspacePayload }>(
+    "migrateWorkspace",
+    [root]
+  );
 }
 
 export async function rollbackWorkspaceMigration(root: string) {
@@ -787,7 +811,10 @@ export async function listSnapshots(workspaceRoot: string) {
 }
 
 export async function createSnapshot(workspaceRoot: string, note = "") {
-  return callJson<WorkspaceSnapshots & { created: WorkspaceSnapshot }>("createSnapshot", [workspaceRoot, note]);
+  return callJson<WorkspaceSnapshots & { created: WorkspaceSnapshot }>("createSnapshot", [
+    workspaceRoot,
+    note
+  ]);
 }
 
 export async function restoreSnapshot(workspaceRoot: string, snapshotId: string) {
@@ -804,12 +831,14 @@ export async function deleteSnapshot(workspaceRoot: string, snapshotId: string) 
 export function imagePoolThumbUrl(workspaceRoot: string, filename: string) {
   const params = imagePoolParams(workspaceRoot, filename);
   params.set("size", "180");
+  params.set("cachePolicy", "validate");
   return `${API_BASE_URL}/api/images/thumb?${params.toString()}`;
 }
 
 export function imagePoolPreviewUrl(workspaceRoot: string, filename: string) {
   const params = imagePoolParams(workspaceRoot, filename);
   params.set("maxEdge", "1600");
+  params.set("cachePolicy", "validate");
   return `${API_BASE_URL}/api/images/preview?${params.toString()}`;
 }
 
@@ -870,6 +899,7 @@ export type ExportResult = {
   videoFrames?: number;
   labelsPlaced?: number;
   skippedRows?: number;
+  detectSkipped?: number;
   warnings?: string[];
   errors?: string[];
 };
@@ -918,8 +948,13 @@ export async function readFilePreviewBase64(
   return callJson<string>("readFilePreviewBase64", [root, relativePath, maxEdge, quality]);
 }
 
-export async function readTextFile(root: string, relativePath: string) {
-  const data = await call<unknown>("readTextFile", [root, relativePath]);
+export async function readTextFile(
+  root: string,
+  relativePath: string,
+  options?: { allowMissing?: boolean }
+) {
+  const args = options?.allowMissing ? [root, relativePath, true] : [root, relativePath];
+  const data = await call<unknown>("readTextFile", args);
   if (typeof data.result === "string") return data.result;
   return JSON.stringify(data.result ?? "", null, 2);
 }
@@ -935,6 +970,30 @@ export async function readLabelTextsBatch(datasetRoot: string, labelPaths: strin
 /** Show a folder in the system file manager. */
 export async function openDirectory(path: string) {
   return callJson<boolean>("openDirectory", [path]);
+}
+
+export type ImageDetectionExportPreview = {
+  total: number; annotated: number; negative: number; missing: number;
+  unreviewedEmpty: number; invalid: number; issues: string[];
+  examples: { missing: string[]; unreviewedEmpty: string[] };
+  problems: {
+    filename: string;
+    status: "missing" | "unreviewedEmpty" | "invalid";
+    detail?: string;
+  }[];
+};
+
+export function previewImageDetectionExport(workspaceRoot: string, filenames?: string[]) {
+  return callJson<ImageDetectionExportPreview>("previewImageDetectionExport", [workspaceRoot, filenames ?? null]);
+}
+
+export type DefaultDatasetExport =
+  | { status: "missing" | "unavailable" | "unverified" }
+  | { status: "available"; exportedAt: string; exportRoot: string;
+      detectImages: number; classifyImages: number; videoFrames: number; detectSkipped: number };
+
+export function getDefaultDatasetExport(workspaceRoot: string) {
+  return callJson<DefaultDatasetExport>("getDefaultDatasetExport", [workspaceRoot]);
 }
 
 /** Export the workspace's annotations as a YOLO dataset (runs as a background job). */

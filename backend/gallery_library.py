@@ -27,6 +27,11 @@ from backend.gallery_tagging_thermal import TaggingThermalPause, TaggingThrottle
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"})
 MAX_PAGE = 200
 MAX_EXPORT = 10000
+ASSET_SORT_COLUMNS = {
+    "newest": "{table}.created_at DESC, {table}.id",
+    "oldest": "{table}.created_at, {table}.id",
+    "rating": "{table}.rating DESC, {table}.created_at DESC, {table}.id",
+}
 # Reverse inference is for images whose generation metadata is gone. Two stages:
 # model tags (local WD tagger) and control maps (preprocessors on the user's ComfyUI).
 _NO_METADATA = "a.has_metadata=0"
@@ -642,11 +647,14 @@ class GalleryLibrary:
                           modelTags=json.loads(row["model_tags"]), caption=row["caption"])
         return record
 
-    def list_assets(self, *, q: str = "", root_id: str | None = None, collection: str | None = None,
-                    min_rating: int = 0, has_metadata: bool | None = None, needs_reverse: bool = False,
-                    review: str | None = None, offset: int = 0, limit: int = 60) -> dict:
-        if offset < 0 or limit < 1 or limit > MAX_PAGE or not 0 <= min_rating <= 5:
-            raise GalleryError(f"Use offset >= 0, limit 1..{MAX_PAGE}, and minRating 0..5.")
+    def _asset_query(self, *, q: str = "", root_id: str | None = None, collection: str | None = None,
+                     min_rating: int = 0, has_metadata: bool | None = None, needs_reverse: bool = False,
+                     review: str | None = None, online: bool | None = None, sort: str = "newest"
+                     ) -> tuple[str, list, str]:
+        if not 0 <= min_rating <= 5:
+            raise GalleryError("Use minRating 0..5.")
+        if sort not in ASSET_SORT_COLUMNS:
+            raise GalleryError("Choose newest, oldest, or rating.")
         conditions, params = [], []
         if min_rating > 0:
             conditions.append("a.rating>=?")
@@ -670,6 +678,9 @@ class GalleryLibrary:
             params.append(int(has_metadata))
         if needs_reverse:
             conditions.append(self._needs_reverse_sql())
+        if online is not None:
+            availability = "EXISTS(SELECT 1 FROM paths p WHERE p.asset_id=a.id AND p.missing=0)"
+            conditions.append(availability if online else f"NOT {availability}")
         q = q.strip()[:1000]
         if q and self._fts:
             tokens = re.findall(r"\w+", q, flags=re.UNICODE)
@@ -683,8 +694,18 @@ class GalleryLibrary:
             conditions.append("a.search_text LIKE ? ESCAPE '\\'")
             params.append("%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
         clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+        return clause, params, ASSET_SORT_COLUMNS[sort]
+
+    def list_assets(self, *, offset: int = 0, limit: int = 60, **query) -> dict:
+        if offset < 0 or not 1 <= limit <= MAX_PAGE:
+            raise GalleryError(f"Use offset >= 0 and limit 1..{MAX_PAGE}.")
+        clause, params, order = self._asset_query(**query)
         with self.connection() as db:
+            db.execute("BEGIN")
             count = db.execute("SELECT count(*) FROM assets a" + clause, params).fetchone()[0]
+            rating_column = ",a.rating" if query.get("sort") == "rating" else ""
+            inner_order = order.format(table="a")
+            outer_order = order.format(table="page")
             # Page IDs first to avoid reading large asset rows for every offset
             # entry. Join each display path from its covering index in this SQL
             # statement, not with one Python round-trip per asset in the grid.
@@ -693,18 +714,48 @@ class GalleryLibrary:
                        a.rating,a.personal_tags,a.collection,a.content_rating,a.created_at,a.modified_at,
                        shown.path AS display_path,shown.missing AS display_missing,r.source AS display_source
                 FROM (
-                    SELECT a.id,a.created_at FROM assets a {clause}
-                    ORDER BY a.created_at DESC,a.id LIMIT ? OFFSET ?
+                    SELECT a.id,a.created_at{rating_column} FROM assets a {clause}
+                    ORDER BY {inner_order} LIMIT ? OFFSET ?
                 ) page
                 JOIN assets a ON a.id=page.id
                 LEFT JOIN paths shown ON shown.path=(
                     SELECT p.path FROM paths p WHERE p.asset_id=page.id ORDER BY p.missing,p.path LIMIT 1
                 )
                 LEFT JOIN roots r ON r.id=shown.root_id
-                ORDER BY page.created_at DESC,page.id
+                ORDER BY {outer_order}
             """, (*params, limit, offset)).fetchall()
             records = [self._record(db, row, brief=True) for row in rows]
         return {"items": records, "total": count, "offset": offset, "limit": limit}
+
+    def asset_selection(self, *, offset: int = 0, length: int | None = None,
+                        first_id: str | None = None, last_id: str | None = None,
+                        skip_offline: bool = False, **query) -> dict:
+        if length is not None and not 1 <= length <= MAX_EXPORT:
+            raise GalleryError(f"Select up to {MAX_EXPORT:,} images at a time.")
+        if offset < 0 or (length is None and offset) or (length is not None and not (first_id and last_id)):
+            raise GalleryError("A selection range needs its first and last image.")
+        clause, params, order = self._asset_query(**query)
+        order = order.format(table="a")
+        online = "1"
+        availability_params = []
+        if skip_offline:
+            root_id = query.get("root_id")
+            root_scope = " AND p.root_id=?" if root_id else ""
+            online = f"EXISTS(SELECT 1 FROM paths p WHERE p.asset_id=a.id AND p.missing=0{root_scope})"
+            if root_id:
+                availability_params.append(root_id)
+        with self.connection() as db:
+            rows = db.execute(f"""
+                SELECT a.id, {online} AS online
+                FROM assets a {clause}
+                ORDER BY {order} LIMIT ? OFFSET ?
+            """, (*availability_params, *params, length if length is not None else MAX_EXPORT + 1, offset)).fetchall()
+        if length is not None and (len(rows) != length or rows[0]["id"] != first_id or rows[-1]["id"] != last_id):
+            raise GalleryError("The gallery order changed. Select the range again.")
+        if len(rows) > MAX_EXPORT:
+            raise GalleryError(f"Select up to {MAX_EXPORT:,} images at a time. Narrow your filters and try again.")
+        ids = [row["id"] for row in rows if row["online"]]
+        return {"ids": ids, "missing": len(rows) - len(ids)}
 
     def asset(self, asset_id: str) -> dict:
         with self.connection() as db:
@@ -1497,9 +1548,9 @@ class GalleryLibrary:
             raise GalleryError("The selection contains multiple bound character triggers. Export each character separately.")
         subdirectories = set()
         if split_shots:
-            from backend.gallery_training_preflight import grouped_split, similar_pairs
+            from backend.gallery_training_preflight import grouped_split, iter_similar_pairs
 
-            plan = grouped_split(split_shots, similar_pairs(split_shots), fraction, seed)
+            plan = grouped_split(split_shots, iter_similar_pairs(split_shots), fraction, seed)
             relative = {shot[key]: f"{plan[shot['id']]}/{shot[key]}" for shot in split_shots
                         for key in ("imageFile", "captionFile")}
             payloads = {relative.get(name, name): value for name, value in payloads.items()}

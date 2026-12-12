@@ -26,12 +26,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from .classes_store import classify_classes, detect_classes, read_classes
 from .image_status import JUNK_CLASS, read_status_rows
+from .label_store import image_label_candidates, require_unique_label, validate_label_text
 from .workspace_layout import IMAGE_EXTENSIONS, WorkspaceLayout, utc_now_iso
 
 SPLITS = ("train", "val")
@@ -45,6 +48,7 @@ class ExportStats:
     video_frames: int = 0
     labels: int = 0
     skipped: int = 0
+    detect_skipped: int = 0
     link: bool = False
     copied_instead_of_linked: int = 0
     warnings: list[str] = field(default_factory=list)
@@ -54,6 +58,51 @@ class ExportStats:
 def export_dirs(layout: WorkspaceLayout, name: str = DEFAULT_EXPORT_NAME, destination: Path | None = None) -> dict[str, Path]:
     root = destination or (layout.exports / name)
     return {"root": root, "detect": root / "detect", "classify": root / "classify"}
+
+
+def read_default_export_receipt(layout: WorkspaceLayout) -> dict[str, Any]:
+    """Read only the published default export, never staged or external exports."""
+    dirs = export_dirs(layout)
+    root = dirs["root"].absolute()
+    manifest_path = root / "rwb-export.json"
+    try:
+        if root.resolve() != root or layout.root.resolve() not in root.parents:
+            return {"status": "unavailable"}
+        if not root.exists():
+            return {"status": "missing"}
+        if not manifest_path.is_file() or manifest_path.resolve() != manifest_path:
+            return {"status": "unavailable"}
+        with manifest_path.open("r", encoding="utf-8") as receipt:
+            manifest = json.loads(receipt.read(65537))
+        workspace = manifest.get("workspace") if isinstance(manifest, dict) else None
+        workspace_id = layout.read_manifest().get("id")
+        if (not isinstance(workspace, dict) or not workspace_id or workspace.get("id") != workspace_id
+                or manifest.get("format") != "rwb-export" or manifest.get("version") != 1):
+            return {"status": "unavailable"}
+        # Older builds wrote this manifest even when the job later reported a
+        # failure; don't infer success from legacy files without a marker.
+        if "complete" not in manifest:
+            return {"status": "unverified"}
+        if manifest["complete"] is not True:
+            return {"status": "unavailable"}
+        exported_at = manifest["exportedAt"]
+        if not isinstance(exported_at, str) or datetime.fromisoformat(exported_at.replace("Z", "+00:00")).tzinfo is None:
+            return {"status": "unavailable"}
+        counts = {key: manifest[key] for key in ("detectImages", "classifyImages", "videoFrames", "detectSkipped")}
+        if any(type(count) is not int or count < 0 for count in counts.values()):
+            return {"status": "unavailable"}
+        anchors = [root / "detect" / name for name in ("data.yaml", "classes.txt")]
+        if any(not path.is_file() or path.resolve() != path for path in anchors):
+            return {"status": "unavailable"}
+        for part in ("images", "labels"):
+            path = dirs["detect"] / part
+            if not path.is_dir() or path.resolve() != path:
+                return {"status": "unavailable"}
+        if counts["classifyImages"] and (not dirs["classify"].is_dir() or dirs["classify"].resolve() != dirs["classify"]):
+            return {"status": "unavailable"}
+        return {"status": "available", "exportedAt": exported_at, "exportRoot": str(root), **counts}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return {"status": "unavailable"}
 
 
 def _place_image(src: Path, dest: Path, stats: ExportStats) -> bool:
@@ -79,6 +128,10 @@ def _check_export_root(root: Path) -> None:
     """Refuse to write into a non-empty folder that is not an earlier export."""
     if root.is_dir() and any(root.iterdir()) and not (root / "rwb-export.json").is_file():
         raise ValueError(f"{root} is not empty and is not a RampageWorkbench export; choose an empty folder.")
+    if (root / "rwb-export.json").exists():
+        manifest = json.loads((root / "rwb-export.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("format") != "rwb-export":
+            raise ValueError("Export manifest is invalid; existing files were kept.")
 
 
 def _clear(path: Path) -> None:
@@ -104,8 +157,33 @@ def _usable_rows(layout: WorkspaceLayout, filenames: set[str] | None, stats: Exp
             stats.skipped += 1
             stats.warnings.append(f"{name}: not found in media, skipped.")
             continue
-        rows.append({"filename": name, "split": row["split"], "detect": detect, "clf": clf, "clf_class": clf_class, "source": source})
+        rows.append({"filename": name, "split": row["split"], "detect": detect, "clf": clf,
+                     "clf_class": clf_class, "source": source, "reviewed": row["reviewed"] == "1"})
     return rows
+
+
+def _remove_stale_classification(root: Path, rows: list[dict[str, Any]]) -> None:
+    targets = {
+        row["filename"].casefold(): (
+            f'{row["split"]}/{row["clf_class"]}' if row["clf"] else None
+        )
+        for row in rows
+    }
+    if not targets:
+        return
+    for split in SPLITS:
+        split_dir = root / split
+        if not split_dir.is_dir():
+            continue
+        for class_dir in split_dir.iterdir():
+            if not class_dir.is_dir():
+                continue
+            current = f"{split}/{class_dir.name}"
+            with os.scandir(class_dir) as entries:
+                for entry in entries:
+                    filename = entry.name.casefold()
+                    if filename in targets and targets[filename] != current and entry.is_file():
+                        Path(entry.path).unlink()
 
 
 def _video_frame_items(layout: WorkspaceLayout, detect_keys: list[str], stats: ExportStats) -> list[dict[str, Any]]:
@@ -224,7 +302,48 @@ def _write_detect_metadata(detect_root: Path, classes: list[dict[str, Any]]) -> 
     (detect_root / "classes.txt").write_text("".join(f"{item['name']}\n" for item in classes), encoding="utf-8")
 
 
-def export_dataset(
+def _export_filenames(filenames: list[str] | None) -> set[str] | None:
+    return {Path(str(item).replace(chr(92), "/")).name for item in filenames} if filenames else None
+
+
+def _detection_label(layout, row, candidates):
+    label = require_unique_label(layout, row["filename"], candidates=candidates)
+    try:
+        raw = label.read_bytes()
+    except FileNotFoundError:
+        return "missing", label, None
+    text = raw.decode("utf-8-sig")
+    validate_label_text(text)
+    status = "annotated" if text.strip() else "negative" if row["reviewed"] else "unreviewedEmpty"
+    return status, label, raw
+
+
+def preview_image_detection_export(layout: WorkspaceLayout, filenames: list[str] | None = None) -> dict:
+    """A read-only point-in-time view of still images eligible for this export."""
+    rows = [row for row in _usable_rows(layout, _export_filenames(filenames), ExportStats()) if row["detect"]]
+    candidates = image_label_candidates(layout, {Path(row["filename"]).stem.casefold() for row in rows})
+    counts = dict.fromkeys(("annotated", "negative", "missing", "unreviewedEmpty", "invalid"), 0)
+    issues = []
+    problems = []
+    examples: dict[str, list[str]] = {"missing": [], "unreviewedEmpty": []}
+    for row in rows:
+        try:
+            status, _, _ = _detection_label(layout, row, candidates)
+        except (ValueError, OSError) as error:
+            status = "invalid"
+            detail = str(error)
+            if len(issues) < 5:
+                issues.append(f'{row["filename"]}: {detail}')
+            problems.append({"filename": row["filename"], "status": status, "detail": detail})
+        counts[status] += 1
+        if status in examples:
+            problems.append({"filename": row["filename"], "status": status})
+            if len(examples[status]) < 5:
+                examples[status].append(row["filename"])
+    return {**counts, "total": len(rows), "issues": issues, "examples": examples, "problems": problems}
+
+
+def _build_dataset(
     layout: WorkspaceLayout,
     *,
     name: str = DEFAULT_EXPORT_NAME,
@@ -241,8 +360,7 @@ def export_dataset(
     video frames are only written by a full export."""
     stats = ExportStats(link=link)
     dirs = export_dirs(layout, name, destination)
-    _check_export_root(dirs["root"])
-    allowed = {Path(str(item).replace("\\", "/")).name for item in filenames} if filenames else None
+    allowed = _export_filenames(filenames)
     rows = _usable_rows(layout, allowed, stats)
     classes = read_classes(layout)
     detect_defs = detect_classes(classes)
@@ -251,30 +369,51 @@ def export_dataset(
     if rebuild and allowed is None:
         _clear(dirs["detect"])
         _clear(dirs["classify"])
+    else:
+        _remove_stale_classification(dirs["classify"], rows)
     for split in SPLITS:
         (dirs["detect"] / "images" / split).mkdir(parents=True, exist_ok=True)
         (dirs["detect"] / "labels" / split).mkdir(parents=True, exist_ok=True)
 
     frames = _video_frame_items(layout, [d["key"] for d in detect_defs], stats) if include_videos and allowed is None else []
     total = max(1, len(rows) + len(frames))
+    built = set()
+    detect_stems = {Path(row["filename"]).stem.casefold() for row in rows if row["detect"]}
+    candidates = image_label_candidates(layout, detect_stems)
     for index, row in enumerate(rows, start=1):
         name_ = row["filename"]
         split = row["split"]
         if row["detect"]:
-            if _place_image(row["source"], dirs["detect"] / "images" / split / name_, stats):
-                stats.detect_images += 1
-            label = layout.image_label_file(name_)
-            dest_label = dirs["detect"] / "labels" / split / label.name
-            if label.is_file():
-                shutil.copy2(label, dest_label)
+            label_status, label, raw_label = _detection_label(layout, row, candidates)
+            if label_status in ("missing", "unreviewedEmpty"):
+                stats.detect_skipped += 1
+                if not row["clf"]:
+                    stats.skipped += 1
+                reason = "missing detection label" if label_status == "missing" else "empty label not confirmed as reviewed"
+                stats.warnings.append(f"{name_}: {reason}; left out of detection.")
+                # For incremental exports this removes only the stale generated
+                # copy in staging. The source and last complete export are safe.
+                for old_split in SPLITS:
+                    (dirs["detect"] / "images" / old_split / name_).unlink(missing_ok=True)
+                    (dirs["detect"] / "labels" / old_split / label.name).unlink(missing_ok=True)
             else:
-                dest_label.write_text("", encoding="utf-8")  # reviewed image with no objects
-            stats.labels += 1
+                for old_split in SPLITS:
+                    if old_split != split:
+                        (dirs["detect"] / "images" / old_split / name_).unlink(missing_ok=True)
+                        (dirs["detect"] / "labels" / old_split / label.name).unlink(missing_ok=True)
+                if _place_image(row["source"], dirs["detect"] / "images" / split / name_, stats):
+                    stats.detect_images += 1
+                # A zero-object image has an explicit, reviewed empty label.
+                assert raw_label is not None
+                (dirs["detect"] / "labels" / split / label.name).write_bytes(raw_label)
+                stats.labels += 1
+                built.add(name_)
         if row["clf"]:
             if row["clf_class"] not in clf_keys:
                 stats.warnings.append(f"{name_}: class '{row['clf_class']}' is not in classes.json.")
             if _place_image(row["source"], dirs["classify"] / split / row["clf_class"] / name_, stats):
                 stats.clf_images += 1
+            built.add(name_)
         if progress:
             progress(index, total, name_)
     done = len(rows)
@@ -287,18 +426,28 @@ def export_dataset(
 
     _write_video_frames(frames, dirs, clf_keys, stats, step)
 
+    # A concurrent import or rename can change label ownership during the
+    # build. Recheck once, before publishing, rather than re-enumerating for
+    # every image or attaching an old label to a newly conflicting image.
+    if image_label_candidates(layout, detect_stems) != candidates:
+        raise ValueError("Detection image filenames changed during export. The previous export was kept; retry.")
+
     _write_detect_metadata(dirs["detect"], detect_defs)
     manifest = {
         "format": "rwb-export",
         "version": 1,
+        "complete": not stats.errors,
         "exportedAt": utc_now_iso(),
         "workspace": {"root": str(layout.root), "id": layout.read_manifest().get("id")},
         "detectImages": stats.detect_images,
         "classifyImages": stats.clf_images,
         "videoFrames": stats.video_frames,
+        "detectSkipped": stats.detect_skipped,
     }
     dirs["root"].mkdir(parents=True, exist_ok=True)
     (dirs["root"] / "rwb-export.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if stats.detect_skipped:
+        stats.warnings.insert(0, f"{stats.detect_skipped} image(s) left out of detection: labels were missing or empty and unreviewed. Open Label > Confirm No Objects for real negative samples.")
     if stats.copied_instead_of_linked:
         stats.warnings.append(f"{stats.copied_instead_of_linked} image(s) were copied: the export folder is on another drive.")
     return {
@@ -313,5 +462,84 @@ def export_dataset(
         "skippedRows": stats.skipped,
         "warnings": stats.warnings[:20],
         "errors": stats.errors,
-        "builtFilenames": sorted(row["filename"] for row in rows),
+        "builtFilenames": sorted(built),
+        "detectSkipped": stats.detect_skipped,
     }
+
+
+def export_dataset(layout: WorkspaceLayout, *, name: str = DEFAULT_EXPORT_NAME,
+                   destination: Path | None = None, rebuild: bool = True,
+                   filenames: list[str] | None = None,
+                   progress: Callable[[int, int, str], None] | None = None,
+                   link: bool = False, include_videos: bool = True,
+                   phase: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Build alongside the last good export; publish only a complete result.
+
+    An exclusive target lock prevents concurrent writers. Interrupted staging and
+    previous directories carry unique names and remain recoverable after a crash.
+    """
+    root = export_dirs(layout, name, destination)["root"].absolute()
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError("Export target must be a real directory.")
+    workspace_root = layout.root.resolve()
+    resolved = root.resolve()
+    if resolved == workspace_root or resolved in workspace_root.parents or layout.media.resolve() == resolved or layout.media.resolve() in resolved.parents:
+        raise ValueError("Export target overlaps workspace source data.")
+    for protected in (workspace_root / "labels", workspace_root / "backups"):
+        if resolved == protected or protected in resolved.parents:
+            raise ValueError("Export target overlaps workspace annotations or backups.")
+    _check_export_root(root)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    lock = root.parent / f".{root.name}.export.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise ValueError(f"Export is already running or needs recovery: {lock}") from None
+    token = uuid.uuid4().hex
+    staging = root.parent / f".{root.name}.staging-{token}"
+    previous = root.parent / f".{root.name}.previous-{token}"
+    try:
+        os.write(fd, json.dumps({"pid": os.getpid(), "target": str(root), "staging": str(staging)}).encode())
+        # Preserve files outside the generated dataset even on a full rebuild.
+        staging.mkdir()
+        if root.is_dir():
+            if phase:
+                phase("Preparing staging from the previous export…")
+            for source in root.iterdir():
+                if rebuild and not filenames and source.name in {"detect", "classify"}:
+                    continue
+                target = staging / source.name
+                if source.is_dir():
+                    shutil.copytree(source, target)
+                else:
+                    shutil.copy2(source, target)
+        if phase:
+            phase("Building dataset from source media and annotations…")
+        result = _build_dataset(layout, name=name, destination=staging, rebuild=rebuild,
+                                filenames=filenames, progress=progress, link=link, include_videos=include_videos)
+        if not result["ok"] or not (staging / "rwb-export.json").is_file():
+            raise ValueError("Incomplete export was not published.")
+        if phase:
+            phase("Publishing the completed export…")
+        had_previous = root.exists()
+        if had_previous:
+            os.replace(root, previous)
+        try:
+            os.replace(staging, root)
+        except OSError:
+            if had_previous and not root.exists():
+                os.replace(previous, root)
+            raise
+        if previous.exists():
+            if phase:
+                phase("Removing the previous export copy…")
+            try:
+                shutil.rmtree(previous)
+            except OSError:
+                result["warnings"].append(f"New export is complete; previous export retained at {previous}")
+        final_dirs = export_dirs(layout, name, root)
+        result.update(exportRoot=str(root), detectDataset=str(final_dirs["detect"]), clfDataset=str(final_dirs["classify"]))
+        return result
+    finally:
+        os.close(fd)
+        lock.unlink()

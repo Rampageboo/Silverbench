@@ -35,10 +35,11 @@ export function StartupOverlay({
 
     function signalPainted() {
       if (cancelled || paintedRef.current) return;
-      paintedRef.current = true;
       window.requestAnimationFrame(() => {
         window.requestAnimationFrame(() => {
-          if (!cancelled) onPainted?.();
+          if (cancelled || paintedRef.current) return;
+          paintedRef.current = true;
+          onPainted?.();
         });
       });
     }

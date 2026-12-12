@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../../api";
+import { useToast } from "../../components/useToast";
 import { errMessage } from "../../lib/errors";
 import { readWorkspaceSessionLite } from "../image-pool/session";
 import {
@@ -62,7 +63,7 @@ export function computePostRemovalIndex(
 type UseBoxLabelOptions = {
   workspaceRoot: string;
   focusFilename?: string | null;
-  onFocusConsumed?: () => void;
+  onFocusConsumed?: (index?: number) => void;
   onReady?: () => void;
 };
 
@@ -114,7 +115,7 @@ export function useBoxLabel({ workspaceRoot, focusFilename, onFocusConsumed, onR
   const shortcutSlotsRef = useRef<Array<BoxLabelShortcutSlot | null> | null>(null);
   const fixedBoxSlotsRef = useRef<Array<FixedBoxSlot | null> | null>(null);
   const toolStateRef = useRef({ pointerToolEnabled: false, autoFitEnabled: false });
-  const pendingFocusFilename = useRef<string | null>(null);
+  const { showToast } = useToast();
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
 
@@ -363,9 +364,6 @@ export function useBoxLabel({ workspaceRoot, focusFilename, onFocusConsumed, onR
         setRestoreScrollTop(parsed.galleryScrollTop ?? null);
         setRestoreImagePath(resumePath || list[index]?.imagePath || "");
 
-        if (focusFilename) {
-          pendingFocusFilename.current = focusFilename;
-        }
         setBoxLabelCache(root, {
           datasetRoot: dataset.datasetRoot,
           mediaDir: dataset.mediaDir || "media",
@@ -396,7 +394,6 @@ export function useBoxLabel({ workspaceRoot, focusFilename, onFocusConsumed, onR
       }
     },
     [
-      focusFilename,
       getBoxLabelCache,
       notifyReady,
       patchBoxLabelCacheLabelIndex,
@@ -408,7 +405,6 @@ export function useBoxLabel({ workspaceRoot, focusFilename, onFocusConsumed, onR
 
   useEffect(() => {
     readyNotified.current = false;
-    pendingFocusFilename.current = null;
     if (!root) {
       notifyReady();
       return;
@@ -433,21 +429,20 @@ export function useBoxLabel({ workspaceRoot, focusFilename, onFocusConsumed, onR
   }, [currentIndex, entries.length]);
 
   useEffect(() => {
-    const focus = pendingFocusFilename.current || focusFilename;
-    if (!focus || !entries.length) return;
-    setImageViewMode("all");
-    const index = resolveIndex(entries, focus);
-    if (index < 0 || !entries[index]) {
-      setStatusText(`"${focus}" is not in workspace media. Import it before labeling.`);
-      pendingFocusFilename.current = null;
+    if (!focusFilename || !datasetRoot || pending) return;
+    const index = entries.findIndex((entry) => entry.basename === focusFilename);
+    if (index < 0) {
+      const present = allEntries.some((entry) => entry.basename === focusFilename);
+      showToast(present ? `"${focusFilename}" is hidden by the current Label filters.`
+        : `"${focusFilename}" is not in workspace media.`, { variant: "error" });
       onFocusConsumed?.();
       return;
     }
     setCurrentIndex(index);
     setRestoreImagePath(entries[index].imagePath);
-    pendingFocusFilename.current = null;
-    onFocusConsumed?.();
-  }, [entries, focusFilename, onFocusConsumed, resolveIndex]);
+    onFocusConsumed?.(index);
+  }, [allEntries, datasetRoot, entries, focusFilename, onFocusConsumed, pending, showToast]);
+
 
   const queueSessionSave = useCallback(
     (

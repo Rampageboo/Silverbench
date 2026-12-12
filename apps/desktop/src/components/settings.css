@@ -1,4 +1,12 @@
 @layer app {
+  .settings-editable-fields {
+    display: grid;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    gap: var(--sp-4);
+    border: 0;
+  }
   .settings-dialog {
     box-sizing: border-box;
     width: min(1000px, calc(100vw - 48px));

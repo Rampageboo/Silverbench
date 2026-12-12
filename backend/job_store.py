@@ -49,6 +49,10 @@ class JobStore:
                 current.update(patch)
                 current["finishedAt"] = time.monotonic()
 
+    def has_active(self) -> bool:
+        with self._lock:
+            return any(job.get("status") not in TERMINAL_JOB_STATUSES for job in self._jobs.values())
+
     def snapshot(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             self._prune_locked()

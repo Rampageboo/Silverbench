@@ -17,8 +17,9 @@ from backend.gallery_training import has_verified_model_pair, installed_training
 
 ARCHIVE = "dataset-archive.json"
 FORMAT = 1
-TOOLS = ("replay_dataset.py", "render_character_dataset.py", "native_action.py", "native_toon.py",
-         "render_actions.py", "character_catalogue.py", "frame_qa.py")
+LEGACY_TOOLS = ("replay_dataset.py", "render_character_dataset.py", "native_action.py", "native_toon.py",
+                "render_actions.py", "character_catalogue.py", "frame_qa.py")
+TOOLS = (*LEGACY_TOOLS, "aegis_parts.py")
 
 
 def read_json(path):
@@ -80,7 +81,9 @@ def cape_selection(source, setup):
     # Load its data, never execute an archived Python helper.
     spec = setup.get("capeSelection")
     if not spec:
-        receipt = source.parent / "cape-geometry.json"
+        receipt = source / "cape-geometry.json"
+        if not receipt.is_file():
+            receipt = source.parent / "cape-geometry.json"
         if not receipt.is_file():
             raise GalleryError("The original cape selection receipt (cape-geometry.json) is missing.")
         mesh = read_json(receipt)[variant["mesh"]]
@@ -245,7 +248,8 @@ def restore(library, payload, *, on_progress, cancelled):
     archive = absolute(payload.get("archiveFolder"), "archive folder")
     output = destination(payload, archive, "outputFolder")
     data = read_json(archive / ARCHIVE)
-    if data["format"] != FORMAT or set(data["renderer"]) != set(TOOLS):
+    tool_names = set(data["renderer"])
+    if data["format"] != FORMAT or tool_names not in (set(LEGACY_TOOLS), set(TOOLS)):
         raise GalleryError("This Silverbench archive format is not supported.")
     hashes = data["renderer"]
     frozen = not matches_installed_renderer(archive, hashes)
@@ -311,6 +315,9 @@ def restore(library, payload, *, on_progress, cancelled):
                 errors.append("Expression weights changed")
             if observed["renderedParts"] != expected["rendered_parts"]:
                 errors.append("Part visibility changed")
+            for key in ("part_states", "part_tags", "part_excluded_tags"):
+                if key in expected and observed.get(key) != expected[key]:
+                    errors.append(f"AegisForge receipt field changed: {key}")
             if errors:
                 mismatches.append({"shot": name, "reasons": errors})
             else:

@@ -503,6 +503,48 @@
     border-left: 1px solid var(--c-line);
   }
 
+  .react-box-label-page .pool-label-preview-header:has(.label-review-header-tools) {
+    flex-wrap: wrap;
+    row-gap: var(--sp-2);
+  }
+
+  .label-review-header-tools {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: var(--sp-2);
+    min-width: 0;
+  }
+
+  .label-review-header-tools > .lwb-review-actions {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 950px) {
+    .label-review-header-tools {
+      flex-basis: 100%;
+    }
+
+    .label-review-header-tools > .label-review-navigation {
+      display: grid;
+      flex-basis: 100%;
+      grid-template-columns: max-content max-content;
+      justify-content: start;
+    }
+
+    .label-review-navigation .label-review-progress {
+      grid-column: 1 / -1;
+    }
+  }
+
+  .label-review-progress {
+    align-self: center;
+    color: var(--c-text-3);
+    font-size: var(--fs-xs);
+  }
+
   /* Viewer: canvas | zoom column, timeline row under both. */
 
   .label-page--workbench .preview-panel .preview-viewer {

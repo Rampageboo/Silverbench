@@ -1,0 +1,31 @@
+@layer app {
+  .resource-menu {
+    position: fixed;
+    z-index: 100000;
+    display: grid;
+    min-width: 218px;
+    gap: 2px;
+    padding: var(--sp-1);
+    background: var(--c-overlay);
+    color: var(--c-text);
+    border: 1px solid var(--c-line-strong);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-pop);
+  }
+  .resource-menu button {
+    justify-content: flex-start;
+    gap: 10px;
+    background: transparent;
+    border: 0;
+    font-size: var(--fs-md);
+    font-weight: 450;
+    min-height: 34px;
+    padding: 6px 10px;
+  }
+  .resource-menu button:focus-visible,
+  .resource-menu button:hover:not(:disabled) {
+    outline: none;
+    background: var(--c-accent-soft);
+    color: var(--c-accent-text);
+  }
+}

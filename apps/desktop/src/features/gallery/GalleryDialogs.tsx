@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { PathField } from "../../components/PathField";
 import { IconClose, IconCopy } from "../../ui/icons";
 import {
   galleryApi,
   galleryImageUrl,
+  type GalleryAssetSummary,
   type GalleryExportRequest,
   type GalleryExportResult,
   type GallerySummary,
@@ -50,7 +51,10 @@ export function Dialog({
         aria-modal="true"
         aria-label={title}
         onPointerDown={(event) => event.stopPropagation()}
-        onKeyDown={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (event.key === "Escape" && !event.nativeEvent.isComposing && !event.defaultPrevented) onClose();
+        }}
       >
         <header className="ui-dialog__head">
           <h2 className="ui-dialog__title">{title}</h2>
@@ -635,6 +639,7 @@ export function ExportDialog({
         await galleryApi.export({
           ...options,
           workspaceFolder: workspace?.folder,
+          workspaceRevision: workspace?.revision,
           ...(mode === "train" && copyImages && (artifact === "dataset" || artifact === "all") ? split : undefined),
           ids,
           destination: destination.trim(),
@@ -664,7 +669,7 @@ export function ExportDialog({
         }
       >
         <p>
-          Exported <strong>{result.count}</strong> records to <code>{result.destination}</code> (
+          Exported <strong>{result.count}</strong> records to <code data-explorer-path={result.destination}>{result.destination}</code> (
           {result.files.length} files)
         </p>
         {result.warnings.length ? (
@@ -681,7 +686,7 @@ export function ExportDialog({
           <span className="ui-field__label">Files</span>
           <ul className="gal-files">
             {result.files.map((file) => (
-              <li key={file}>{file}</li>
+              <li key={file} data-explorer-path={file}>{file}</li>
             ))}
           </ul>
         </div>
@@ -692,16 +697,16 @@ export function ExportDialog({
   const tomlNote = copyImages && (artifact === "dataset" || (mode === "train" && artifact === "all"));
   function chooseFormat(value: "noobai" | "anima") {
     setFormat(value);
+    if (mode === "train") setExtension(value === "noobai" ? ".txt" : ".atxt");
     if (workspace) {
       setDestination(workspace.resolved.datasets[value]);
-      setExtension(value === "noobai" ? ".txt" : ".atxt");
     }
   }
   return (
     <Dialog
       title={`Export ${ids.length} images`}
       wide
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose(); }}
       footer={
         <>
           <button type="button" className="ui-btn--ghost" onClick={onClose} disabled={busy}>
@@ -834,55 +839,101 @@ export function ExportDialog({
 
 // ── Image viewer ─────────────────────────────────────────────────────────────
 
-export function ImageViewer({
-  id,
-  filename,
-  onClose,
-  onStep
-}: {
-  id: string;
-  filename: string;
-  onClose: () => void;
-  onStep: (delta: -1 | 1) => void;
-}) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [id]);
-  useEffect(() => {
-    function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
-      else if (event.key === "ArrowLeft") onStep(-1);
-      else if (event.key === "ArrowRight") onStep(1);
-      else return;
-      event.preventDefault();
-      event.stopPropagation();
-    }
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose, onStep]);
+function ViewerImage({ id, filename }: Pick<GalleryAssetSummary, "id" | "filename">) {
+  const [status, setStatus] = useState<"loading" | "loaded" | "failed">("loading");
+  const [thumbnailFailed, setThumbnailFailed] = useState(false);
 
   return (
-    <div className="gal-viewer" role="dialog" aria-modal="true" aria-label={filename} onPointerDown={onClose}>
-      <header onPointerDown={(event) => event.stopPropagation()}>
-        <span>{filename}</span>
-        <button
-          type="button"
-          className="ui-btn--ghost ui-btn--icon ui-btn--sm"
-          onClick={onClose}
-          aria-label="Close"
-        >
-          <IconClose size={14} />
-        </button>
-      </header>
-      {failed ? (
-        <p className="gal-viewer__error">Cannot load the image: the file may be offline, moved or damaged</p>
-      ) : (
+    <>
+      {status !== "loaded" && !thumbnailFailed ? (
+        <img src={galleryImageUrl(id)} alt="" onError={() => setThumbnailFailed(true)} />
+      ) : null}
+      {status !== "failed" ? (
         <img
           src={galleryImageUrl(id, true)}
           alt={filename}
-          onPointerDown={(event) => event.stopPropagation()}
-          onError={() => setFailed(true)}
+          className={status === "loaded" ? undefined : "gal-viewer__loading-image"}
+          onLoad={() => setStatus("loaded")}
+          onError={() => setStatus("failed")}
         />
-      )}
-    </div>
+      ) : null}
+      {status === "loading" ? <p className="gal-viewer__message" role="status">Loading original…</p> : null}
+      {status === "failed" ? (
+        <p className="gal-viewer__message" role="alert">Cannot load the original image</p>
+      ) : null}
+    </>
+  );
+}
+
+export function ImageViewer({
+  rootId,
+  asset,
+  obscured,
+  loadError,
+  index,
+  total,
+  onReveal,
+  onClose,
+  onStep
+}: {
+  rootId?: string;
+  asset: Pick<GalleryAssetSummary, "id" | "filename" | "path"> | null;
+  obscured: boolean;
+  loadError: string;
+  index: number;
+  total: number;
+  onReveal: () => void;
+  onClose: () => void;
+  onStep: (delta: -1 | 1) => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+    return () => dialog?.close();
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="gal-viewer"
+      data-explorer-gallery={asset?.id}
+      data-explorer-gallery-root={asset ? rootId : undefined}
+      data-explorer-path={asset?.path}
+      aria-label={asset?.filename ?? "Image preview"}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
+      onKeyDown={(event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        event.stopPropagation();
+        onStep(event.key === "ArrowLeft" ? -1 : 1);
+      }}
+    >
+      <header>
+        <span title={asset?.filename}>{asset?.filename ?? "Image preview"}</span>
+        {total > 0 ? <span aria-live="polite">{index + 1} / {total}</span> : null}
+        <button type="button" className="ui-btn--sm" disabled={index <= 0} onClick={() => onStep(-1)}>
+          Previous
+        </button>
+        <button type="button" className="ui-btn--sm" disabled={index >= total - 1} onClick={() => onStep(1)}>
+          Next
+        </button>
+        <button type="button" className="ui-btn--ghost ui-btn--icon ui-btn--sm"
+          onClick={onClose} aria-label="Close image preview" autoFocus>
+          <IconClose size={14} />
+        </button>
+      </header>
+      <div className="gal-viewer__stage" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+        {!asset ? (
+          <p className="gal-viewer__message" role={loadError ? "alert" : "status"}>
+            {loadError || (total ? "Loading image…" : "No matching images")}
+          </p>
+        ) : obscured ? (
+          <button type="button" className="ui-btn--sm gal-viewer__reveal" onClick={onReveal}>Reveal this image</button>
+        ) : (
+          <ViewerImage key={asset.id} id={asset.id} filename={asset.filename} />
+        )}
+      </div>
+    </dialog>
   );
 }

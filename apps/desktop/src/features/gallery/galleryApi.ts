@@ -272,6 +272,7 @@ export type PromptOptions = {
   trainingKind?: "character" | "style";
   sourceTag?: string;
 };
+export type AssetSort = "newest" | "oldest" | "rating";
 export type AssetQuery = {
   q?: string;
   rootId?: string;
@@ -280,6 +281,8 @@ export type AssetQuery = {
   hasMetadata?: boolean;
   needsReverse?: boolean;
   review?: "flagged" | LoraReviewKind;
+  online?: boolean;
+  sort?: AssetSort;
   offset?: number;
   limit?: number;
 };
@@ -331,6 +334,7 @@ export type GalleryExportRequest = PromptOptions & {
   validationFraction?: number;
   splitSeed?: string;
   workspaceFolder?: string;
+  workspaceRevision?: string;
 };
 export type TrainingSplitOptions = { validationFraction: number; splitSeed: string };
 export type WorkspaceFormat = "noobai" | "anima";
@@ -341,6 +345,7 @@ export type LoraWorkspaceDocument = {
   sampleActions: number;
   character: { blend: string; trigger: string; outfitTrigger: string };
   paths: Record<"renders" | "archives" | "datasets" | "loras", string>;
+  renderRoot?: string;
   profiles: Record<string, { prepare: string; train: string }>;
 };
 export type LoraWorkspace = {
@@ -354,6 +359,8 @@ export type LoraWorkspace = {
 export type TrainingPreflightResult = {
   total: number;
   ready: number;
+  readyIds?: string[];
+  selectionError?: string | null;
   findings: { id: string; filename: string; issues: string[] }[];
   models: Record<string, number>;
   modelFingerprints: Record<string, { modelSha256: string; tagsSha256: string }> | null;
@@ -423,6 +430,21 @@ export function galleryRenderImageUrl(id: string, action: string, filename: stri
 }
 
 /** Thin typed calls only. State, selection, polling, drafts and layout belong to the frontend. */
+export type AssetSelectionQuery = Omit<AssetQuery, "limit"> & {
+  length?: number;
+  firstId?: string;
+  lastId?: string;
+  skipOffline?: boolean;
+};
+
+function assetQueryParams(query: AssetQuery | AssetSelectionQuery) {
+  const params = new URLSearchParams();
+  Object.entries(query).forEach(([key, value]) => {
+    if (value !== undefined) params.set(key, String(value));
+  });
+  return params;
+}
+
 export const galleryApi = {
   status: (signal?: AbortSignal) => galleryRequest<GalleryStatus>("/status", undefined, signal),
   capabilities: (signal?: AbortSignal) =>
@@ -434,13 +456,12 @@ export const galleryApi = {
     galleryRequest<GalleryRoot & { job: GalleryJob }>("/roots", root, signal),
   scan: (rootId?: string, signal?: AbortSignal) =>
     galleryRequest<GalleryJob>("/scan", rootId ? { rootId } : {}, signal),
-  assets: (query: AssetQuery = {}, signal?: AbortSignal) => {
-    const params = new URLSearchParams();
-    Object.entries(query).forEach(([key, value]) => {
-      if (value !== undefined) params.set(key, String(value));
-    });
-    return galleryRequest<GalleryPageResult>(`/assets?${params}`, undefined, signal);
-  },
+  assets: (query: AssetQuery = {}, signal?: AbortSignal) =>
+    galleryRequest<GalleryPageResult>(`/assets?${assetQueryParams(query)}`, undefined, signal),
+  assetSelection: (query: AssetSelectionQuery, signal?: AbortSignal) =>
+    galleryRequest<{ ids: string[]; missing: number }>(
+      `/asset-selection?${assetQueryParams(query)}`, undefined, signal
+    ),
   asset: (id: string, signal?: AbortSignal) =>
     galleryRequest<GalleryAssetDetail>(assetPath(id), undefined, signal),
   loraReviewEvidence: (id: string, payload: { rootId?: string; scoreQuery: string; options: PromptOptions }, signal?: AbortSignal) =>
@@ -476,10 +497,10 @@ export const galleryApi = {
     galleryRequest<LoraWorkspace>("/lora-workspace/open", { folder }, signal),
   useLoraWorkspace: (folder: string) =>
     galleryRequest<LoraWorkspace>("/lora-workspace/use", { folder }),
-  saveLoraWorkspace: (folder: string, revision: string, changes: Pick<LoraWorkspaceDocument, "version" | "profile" | "sampleActions" | "character" | "paths">) =>
+  saveLoraWorkspace: (folder: string, revision: string, changes: Pick<LoraWorkspaceDocument, "version" | "profile" | "sampleActions" | "character" | "paths" | "renderRoot"> & { assignment?: LoraWorkspace["assignment"] }) =>
     galleryRequest<LoraWorkspace>("/lora-workspace/save", { folder, revision, changes }),
-  prepareLoraWorkspaceTraining: (folder: string, format: WorkspaceFormat) =>
-    galleryRequest<{ datasetConfig: string; weightsDirectory: string; count: number }>("/lora-workspace/prepare-training", { folder, format }),
+  prepareLoraWorkspaceTraining: (folder: string, format: WorkspaceFormat, revision: string) =>
+    galleryRequest<{ datasetConfig: string; weightsDirectory: string; count: number; format: WorkspaceFormat }>("/lora-workspace/prepare-training", { folder, format, revision }),
   breakdown: (id: string, signal?: AbortSignal) =>
     galleryRequest<GalleryBreakdown>(`${assetPath(id)}/breakdown`, undefined, signal),
   workflow: (id: string, signal?: AbortSignal) =>

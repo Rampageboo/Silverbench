@@ -47,12 +47,19 @@ export async function loadPairBoxes(datasetRoot: string, pair: SmartCropPair) {
     .filter((box) => !Number.isNaN(box.classId));
 }
 
-export async function previewSmartCropPlans(datasetRoot: string, pair: SmartCropPair, settings: SmartCropSettings) {
+export async function previewSmartCropPlans(
+  datasetRoot: string,
+  pair: SmartCropPair,
+  settings: SmartCropSettings,
+  render: (bitmap: ImageBitmap, plans: SmartCropPlan[]) => void
+) {
   const bitmap = await loadImageBitmap(datasetRoot, pair.imagePath);
-  const boxes = await loadPairBoxes(datasetRoot, pair);
-  const plans = chooseSmartCropPlans(bitmap.width, bitmap.height, boxes, settings);
-  bitmap.close();
-  return plans;
+  try {
+    const boxes = await loadPairBoxes(datasetRoot, pair);
+    render(bitmap, chooseSmartCropPlans(bitmap.width, bitmap.height, boxes, settings));
+  } finally {
+    bitmap.close();
+  }
 }
 
 export async function cropPairIntoOutputs(
@@ -64,36 +71,38 @@ export async function cropPairIntoOutputs(
   trainLines: string[]
 ) {
   const bitmap = await loadImageBitmap(datasetRoot, pair.imagePath);
-  const boxes = await loadPairBoxes(datasetRoot, pair);
-  const plans = chooseSmartCropPlans(bitmap.width, bitmap.height, boxes, settings);
-  if (!plans.length) {
-    bitmap.close();
-    return { crops: 0, boxes: 0 };
-  }
-  const extension = outputImageExtension(pair.imagePath);
-  const mime = mimeFor(pair.imagePath);
-  const stem = sanitizeCropFilename(pair.imagePath.split("/").pop()?.replace(/\.[^.]+$/, "") || "image");
-  const hash = smallPathHash(pair.imagePath);
-  let keptBoxes = 0;
+  try {
+    const boxes = await loadPairBoxes(datasetRoot, pair);
+    const plans = chooseSmartCropPlans(bitmap.width, bitmap.height, boxes, settings);
+    if (!plans.length) {
+      return { crops: 0, boxes: 0 };
+    }
+    const extension = outputImageExtension(pair.imagePath);
+    const mime = mimeFor(pair.imagePath);
+    const stem = sanitizeCropFilename(pair.imagePath.split("/").pop()?.replace(/\.[^.]+$/, "") || "image");
+    const hash = smallPathHash(pair.imagePath);
+    let keptBoxes = 0;
 
-  for (let index = 0; index < plans.length; index += 1) {
-    const plan = plans[index];
-    const canvas = document.createElement("canvas");
-    canvas.width = plan.rect.w;
-    canvas.height = plan.rect.h;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) continue;
-    ctx.drawImage(bitmap, plan.rect.x, plan.rect.y, plan.rect.w, plan.rect.h, 0, 0, plan.rect.w, plan.rect.h);
-    const name = `${stem}_${hash}_${runId}_crop${String(index + 1).padStart(2, "0")}`;
-    const imagePath = `images/crops/${name}.${extension}`;
-    const labelPath = `labels/crops/${name}.txt`;
-    await writeFileBase64(datasetRoot, `${outputPrefix}/${imagePath}`, canvasToBase64(canvas, mime));
-    await writeTextFile(datasetRoot, `${outputPrefix}/${labelPath}`, boxesToText(plan.boxes));
-    trainLines.push(imagePath);
-    keptBoxes += plan.boxes.length;
+    for (let index = 0; index < plans.length; index += 1) {
+      const plan = plans[index];
+      const canvas = document.createElement("canvas");
+      canvas.width = plan.rect.w;
+      canvas.height = plan.rect.h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) continue;
+      ctx.drawImage(bitmap, plan.rect.x, plan.rect.y, plan.rect.w, plan.rect.h, 0, 0, plan.rect.w, plan.rect.h);
+      const name = `${stem}_${hash}_${runId}_crop${String(index + 1).padStart(2, "0")}`;
+      const imagePath = `images/crops/${name}.${extension}`;
+      const labelPath = `labels/crops/${name}.txt`;
+      await writeFileBase64(datasetRoot, `${outputPrefix}/${imagePath}`, canvasToBase64(canvas, mime));
+      await writeTextFile(datasetRoot, `${outputPrefix}/${labelPath}`, boxesToText(plan.boxes));
+      trainLines.push(imagePath);
+      keptBoxes += plan.boxes.length;
+    }
+    return { crops: plans.length, boxes: keptBoxes };
+  } finally {
+    bitmap.close();
   }
-  bitmap.close();
-  return { crops: plans.length, boxes: keptBoxes };
 }
 
 export async function writeSmartCropDatasetFiles(

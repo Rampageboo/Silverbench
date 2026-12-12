@@ -38,12 +38,7 @@ export async function loadVideoSegmentManifest(
   videoDurationMs: number
 ): Promise<VideoSegmentManifest> {
   const relPath = videoSegmentManifestPath(videoPath);
-  let text: string;
-  try {
-    text = await readTextFile(workspaceRoot, relPath);
-  } catch {
-    return createEmptyManifest(videoPath, videoDurationMs);
-  }
+  const text = await readTextFile(workspaceRoot, relPath, { allowMissing: true });
   if (!text.trim()) return createEmptyManifest(videoPath, videoDurationMs);
   try {
     const normalized = normalizeVideoSegmentManifest(JSON.parse(text));
@@ -67,4 +62,3 @@ export async function saveVideoSegmentManifest(
   };
   await writeTextFile(workspaceRoot, relPath, `${JSON.stringify(next, null, 2)}\n`);
 }
-

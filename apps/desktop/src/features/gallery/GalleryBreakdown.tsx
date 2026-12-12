@@ -34,6 +34,8 @@ function Reference({
     return (
       <a
         className="gal-ref"
+        data-explorer-gallery={assetId}
+        data-explorer-reference={image.node}
         href={galleryReferenceUrl(assetId, image.node)}
         target="_blank"
         rel="noreferrer"

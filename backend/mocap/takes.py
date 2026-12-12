@@ -496,6 +496,11 @@ def cancel_all_captures() -> None:
             job.cancel()
 
 
+def has_shutdown_work() -> bool:
+    with _JOBS_LOCK:
+        return bool(_DIRTY) or any(job.running for job in _JOBS.values())
+
+
 def wait_for_capture(layout: WorkspaceLayout, take_id: str, timeout: float | None = None) -> None:
     """For tests and scripts."""
     job = _JOBS.get(str(take_dir(layout, take_id)))

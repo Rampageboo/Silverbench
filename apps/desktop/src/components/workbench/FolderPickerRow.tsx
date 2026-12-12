@@ -20,7 +20,7 @@ export function FolderPickerRow({
   onBrowse
 }: FolderPickerRowProps) {
   return (
-    <label>
+    <label data-explorer-path={value.trim() || undefined}>
       {label}
       <div className="row">
         <input

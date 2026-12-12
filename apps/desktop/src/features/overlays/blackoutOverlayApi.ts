@@ -76,17 +76,12 @@ export async function loadBlackoutOverlays(
   overlaysRoot = DEFAULT_OVERLAYS_ROOT
 ): Promise<BlackoutOverlayManifest> {
   const relativePath = blackoutManifestRelativePath(sourceKey, overlaysRoot);
-  let text: string;
-  try {
-    text = await readTextFile(workspaceRoot, relativePath);
-  } catch {
-    return emptyBlackoutManifest();
-  }
+  const text = await readTextFile(workspaceRoot, relativePath, { allowMissing: true });
   if (!text.trim()) return emptyBlackoutManifest();
   try {
     return normalizeBlackoutOverlayManifest(JSON.parse(text));
-  } catch {
-    return emptyBlackoutManifest();
+  } catch (error) {
+    throw new Error(`Cannot read ${relativePath}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

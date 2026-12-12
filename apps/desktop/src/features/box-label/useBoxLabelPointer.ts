@@ -168,7 +168,7 @@ export function useBoxLabelPointer({
 
       const hit = hitTest(canvasPoint, display, boxesRef.current, imageW, imageH);
       if (hit.index >= 0) {
-        pushUndo("edit box");
+        const originalBox = boxesRef.current[hit.index];
         setSelectedBoxId(hit.index);
         setSelectedProposalId?.(null);
         setCurrentClass(boxesRef.current[hit.index].classId);
@@ -177,7 +177,8 @@ export function useBoxLabelPointer({
           index: hit.index,
           handle: hit.handle,
           start: pixelPoint,
-          startRect: boxToImagePixelRect(boxesRef.current[hit.index], imageW, imageH),
+          startRect: boxToImagePixelRect(originalBox, imageW, imageH),
+          originalBox,
           moved: false
         };
       } else if (proposalsRef && setSelectedProposalId) {
@@ -211,7 +212,6 @@ export function useBoxLabelPointer({
       onMaterializeProposal,
       pointerToolEnabled,
       proposalsRef,
-      pushUndo,
       scheduleDraw,
       selectedProposalIdRef,
       setCurrentClass,
@@ -311,16 +311,22 @@ export function useBoxLabelPointer({
   const onPointerUp = useCallback(
     (event: ReactPointerEvent<HTMLCanvasElement>) => {
       const canvas = canvasRef.current;
-      const display = displayRef.current;
-      if (!canvas || !display) return;
-      try {
-        canvas.releasePointerCapture(event.pointerId);
-      } catch {
-        // pointer capture may already be released
-      }
       const drag = dragRef.current;
       dragRef.current = null;
+      if (!canvas) return;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
       if (!drag) return;
+
+      if (event.type === "pointercancel" || event.type === "lostpointercapture") {
+        if (drag.type === "box" && drag.moved) {
+          const restored = boxesRef.current.slice();
+          restored[drag.index] = drag.originalBox;
+          boxesRef.current = restored;
+        }
+        canvas.style.cursor = defaultPoolLabelCursor({ pointerToolEnabled, autoFitEnabled, blackBoxEnabled }, boxAdjustModeRef.current);
+        scheduleDraw();
+        return;
+      }
 
       if (drag.type === "pan") {
         if (drag.button === 2 && drag.pureClick) {
@@ -407,8 +413,14 @@ export function useBoxLabelPointer({
           recordMessage || (fittedRect !== rect ? "Color Select box saved. Shift keeps drawn box." : "Box added.")
         );
       } else if (drag.type === "box" && drag.moved) {
-        setBoxes(boxesRef.current.slice());
-        const box = boxesRef.current[drag.index];
+        const edited = boxesRef.current.slice();
+        const before = edited.slice();
+        before[drag.index] = drag.originalBox;
+        boxesRef.current = before;
+        pushUndo("edit box");
+        boxesRef.current = edited;
+        setBoxes(edited);
+        const box = edited[drag.index];
         if (box) syncBoxToSelected(box, "sync edited box", { pushUndo: false }).catch(() => {});
         void persistLabels("Box edited.");
       }
@@ -420,6 +432,7 @@ export function useBoxLabelPointer({
       autoFitEnabled,
       blackBoxEnabled,
       boxesRef,
+      boxAdjustModeRef,
       canvasRef,
       classRef,
       classesRef,

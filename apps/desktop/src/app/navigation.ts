@@ -4,6 +4,7 @@ import type { ToolTab } from "../types/tools";
 import {
   IconBox,
   IconCrop,
+  IconCube,
   IconFlow,
   IconGallery,
   IconImages,
@@ -198,7 +199,7 @@ const SECONDARY_NAV_ITEMS: NavItem[] = [
   }
 ];
 
-export type WorkbenchModuleId = "gallery" | "lora" | "yolo" | "mocap";
+export type WorkbenchModuleId = "gallery" | "models" | "lora" | "yolo" | "mocap";
 
 export type WorkbenchModule = {
   id: WorkbenchModuleId;
@@ -234,7 +235,7 @@ export const MODULES: WorkbenchModule[] = [
   {
     id: "gallery",
     label: "图库",
-    description: "浏览、筛选、标注与导出图片",
+    description: "检索图片、解析生成参数、整理提示词",
     icon: IconGallery,
     landing: { tab: "gallery" },
     groups: galleryGroups,
@@ -242,9 +243,25 @@ export const MODULES: WorkbenchModule[] = [
     workspace: false
   },
   {
+    id: "models",
+    label: "模型库",
+    description: "浏览 3D 模型、预览与收藏",
+    icon: IconCube,
+    landing: { tab: "models" },
+    groups: [{
+      id: "models", label: null,
+      items: [{
+        id: "model-library", label: "模型库", icon: IconCube, target: { tab: "models" },
+        keywords: "3d model library blender blend fbx obj glb pmx vrm 模型 预览 收藏"
+      }]
+    }],
+    secondary: [],
+    workspace: false
+  },
+  {
     id: "lora",
     label: "LoRA",
-    description: "角色渲染、训练图筛选与 Caption 导出",
+    description: "角色图集、打标与导出",
     icon: IconSparkle,
     landing: loraGallery.target,
     groups: [{
@@ -262,7 +279,7 @@ export const MODULES: WorkbenchModule[] = [
   {
     id: "yolo",
     label: "YOLO",
-    description: "管理数据、标注、复核与训练",
+    description: "管理素材、标注与复核",
     icon: IconBox,
     landing: { tab: "library" },
     groups: YOLO_NAV_GROUPS,
@@ -275,7 +292,7 @@ export const MODULES: WorkbenchModule[] = [
   {
     id: "mocap",
     label: "动捕",
-    description: "捕捉、回看、修正并导出动作",
+    description: "捕捉、修正与导出动作",
     icon: IconMotion,
     landing: { tab: "mocap" },
     groups: [mocapGroup],
@@ -289,6 +306,31 @@ export function moduleAllowsTab(module: WorkbenchModule, tab: ToolTab) {
     module.groups.some((group) => group.items.some((item) => item.target.tab === tab)) ||
     module.secondary.some((item) => item.target.tab === tab)
   );
+}
+
+/** Store only stable navigation IDs, never workspace paths or asset names. */
+export const LAST_TOOL_KEY = "silverbench.lastTool.v1";
+export const TOOL_DESTINATIONS = MODULES.flatMap((module) =>
+  [...module.groups.flatMap((group) => group.items), ...module.secondary].map((item) => ({
+    module,
+    item,
+    id: `${module.id}/${item.id}`
+  }))
+);
+
+export function destinationFor(moduleId: WorkbenchModuleId, tab: ToolTab, imageTab: ImageWorkspaceTab) {
+  return TOOL_DESTINATIONS.find(({ module, item }) =>
+    module.id === moduleId && isNavItemActive(item, tab, imageTab)
+  );
+}
+
+export function readLastTool() {
+  try {
+    const id = window.localStorage.getItem(LAST_TOOL_KEY);
+    return TOOL_DESTINATIONS.find((destination) => destination.id === id);
+  } catch {
+    return undefined;
+  }
 }
 
 export function isNavItemActive(item: NavItem, activeTab: ToolTab, imageTab: ImageWorkspaceTab): boolean {

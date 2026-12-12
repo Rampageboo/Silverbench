@@ -8,6 +8,7 @@ export type BoxLabelEntry = {
   imagePath: string;
   labelPath: string;
   basename: string;
+  labelSnapshot?: { version: string | null; loaded: boolean };
 };
 
 export function entryBasename(imagePath: string) {
@@ -68,15 +69,20 @@ export async function loadDetectDatasetClassIndex(
 }
 
 export async function loadEntryLabels(datasetRoot: string, entry: BoxLabelEntry) {
-  try {
-    return parseLabels(await api.readTextFile(datasetRoot, entry.labelPath));
-  } catch {
-    return [];
-  }
+  entry.labelSnapshot = { version: null, loaded: false };
+  const result = await api.readLabelFile(datasetRoot, entry.basename);
+  entry.labelSnapshot = { version: result.version, loaded: true };
+  return parseLabels(result.text);
 }
 
 export async function saveEntryLabels(datasetRoot: string, entry: BoxLabelEntry, boxes: LabelBox[]) {
-  await api.writeTextFile(datasetRoot, entry.labelPath, boxesToText(boxes));
+  if (!entry.labelSnapshot?.loaded) throw new Error("Labels are not loaded. Retry loading before saving.");
+  const result = await api.writeLabelFile(
+    datasetRoot,
+    entry.basename,
+    boxesToText(boxes),
+    entry.labelSnapshot.version
+  );
+  entry.labelSnapshot = { version: result.version, loaded: true };
   return boxes;
 }
-

@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../../api";
 import {
@@ -456,6 +457,7 @@ export function AutoLabelModelPanel({
             <div
               className={`alm-panel-value${detectSet ? "" : " alm-panel-value--unset"}`}
               title={detectName}
+              data-explorer-path={workspaceRoot && detectModel ? workspaceAbsolute(workspaceRoot, detectModel) : undefined}
             >
               {detectName}
             </div>
@@ -505,6 +507,7 @@ export function AutoLabelModelPanel({
             <div
               className={`alm-panel-value${classifySet ? "" : " alm-panel-value--unset"}`}
               title={classifyName}
+              data-explorer-path={workspaceRoot && classifyModel ? workspaceAbsolute(workspaceRoot, classifyModel) : undefined}
             >
               {classifyName}
             </div>

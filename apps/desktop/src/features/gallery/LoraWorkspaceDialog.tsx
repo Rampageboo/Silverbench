@@ -6,6 +6,7 @@ import { errorText } from "./useGallery";
 
 const PATH_LABELS = { renders: "渲染", archives: "封存", datasets: "训练集", loras: "LoRA 权重" };
 const LABELS: Record<WorkspaceFormat, string> = { noobai: "NoobAI", anima: "Anima" };
+const GPUS: Record<string, string> = { "4060": "RTX 4060", "5070ti": "RTX 5070 Ti", "4090": "RTX 4090" };
 
 export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
   selected?: LoraWorkspace;
@@ -18,7 +19,8 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
   const [draft, setDraft] = useState(selected?.document);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [prepared, setPrepared] = useState<{ datasetConfig: string; weightsDirectory: string; count: number }>();
+  const [custom, setCustom] = useState<LoraWorkspace["assignment"]>();
+  const [prepared, setPrepared] = useState<{ datasetConfig: string; weightsDirectory: string; count: number; format: WorkspaceFormat }>();
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -30,21 +32,22 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
 
   function load(next: LoraWorkspace) {
     setWorkspace(next);
+    setCustom(undefined);
     setDraft(next.document);
     setPrepared(undefined);
   }
-  const changed = JSON.stringify(workspace?.document ?? null) !== JSON.stringify(draft ?? null);
-  const assignment = draft?.profiles[draft.profile];
+  const changed = Boolean(custom) || JSON.stringify(workspace?.document ?? null) !== JSON.stringify(draft ?? null);
+  const assignment = custom ?? draft?.profiles[draft.profile];
 
   return (
-    <Dialog title="LoRA NAS 工作区" wide onClose={onClose} footer={<>
-      <button type="button" onClick={onClose}>关闭</button>
+    <Dialog title="LoRA NAS 工作区" wide onClose={() => { if (!busy) onClose(); }} footer={<>
+      <button type="button" disabled={busy} onClick={onClose}>关闭</button>
       <button type="button" className="ui-btn--solid" disabled={busy || !workspace || !draft}
         onClick={() => void run(async () => {
           if (!workspace || !draft) return;
-          const { character, paths, profile, sampleActions, version } = draft;
-          if (changed) await galleryApi.saveLoraWorkspace(workspace.folder, workspace.revision,
-            { character, paths, profile, sampleActions, version });
+          const { character, paths, profile, sampleActions, version, renderRoot } = draft;
+          if (changed) load(await galleryApi.saveLoraWorkspace(workspace.folder, workspace.revision,
+            { character, paths, profile, sampleActions, version, renderRoot, assignment: custom }));
           onUse(await galleryApi.useLoraWorkspace(workspace.folder));
         })}>
         {changed ? "保存并使用" : "使用此工作区"}
@@ -55,7 +58,7 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
         打开 workspace.json
       </button>
       {workspace && draft ? (
-        <div className="lora-review">
+        <fieldset className="lora-review" disabled={busy} style={{ border: 0, padding: 0, minWidth: 0 }}>
           <h3>{draft.name}</h3>
           <p>本机 {workspace.machine.gpu || "GPU 未检测到"}</p>
           <div className="ui-field-row">
@@ -67,13 +70,32 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
                 onChange={(event) => setDraft({ ...draft, sampleActions: Number(event.target.value) })} />
             </label>
             <label className="ui-field"><span className="ui-field__label">机器分工</span>
-              <select value={draft.profile} onChange={(event) => setDraft({ ...draft, profile: event.target.value })}>
-                {Object.keys(draft.profiles).map((profile) =>
-                  <option key={profile} value={profile}>{profile === "split" ? "5070 Ti 准备 · 4090 训练" : profile === "all-4090" ? "4090 一条龙" : profile}</option>)}
+              <select value={custom ? "" : draft.profile} onChange={(event) => {
+                if (!event.target.value) setCustom(draft.profiles[draft.profile]);
+                else {
+                  setCustom(undefined);
+                  setDraft({ ...draft, profile: event.target.value });
+                }
+              }}>
+                {Object.entries(draft.profiles).map(([name, machines]) =>
+                  <option key={name} value={name}>{name} · {machines.prepare} → {machines.train}</option>)}
+                <option value="">自定义分工…</option>
               </select>
             </label>
           </div>
-          <p>数据准备 {assignment?.prepare} · 训练 {assignment?.train}</p>
+          {custom ? <div className="ui-field-row">
+            {(["prepare", "train"] as const).map((stage) => (
+              <label className="ui-field" key={stage}>
+                <span className="ui-field__label">{stage === "prepare" ? "渲染与数据准备" : "接收训练集"}</span>
+                <select value={custom[stage]} onChange={(event) => setCustom({ ...custom, [stage]: event.target.value })}>
+                  {Object.entries(GPUS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </label>
+            ))}
+          </div> : null}
+          {assignment ? <p>渲染与数据准备 {GPUS[assignment.prepare]} · 接收训练集 {GPUS[assignment.train]}</p> : null}
+          {assignment && workspace.machine.id !== assignment.prepare && workspace.machine.id !== assignment.train ?
+            <p className="gal-warn">本机不匹配当前分工，只能查看和修改设置。</p> : null}
           <PathField label="角色 Blender 文件" kind="file" value={draft.character.blend}
             onChange={(blend) => setDraft({ ...draft, character: { ...draft.character, blend } })} />
           <div className="ui-field-row">
@@ -83,11 +105,15 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
                   ...draft, character: { ...draft.character, [key]: event.target.value }
                 })} /></label>)}
           </div>
+          <PathField label="共享图集角色文件夹（可选）" value={draft.renderRoot ?? ""}
+            onChange={(renderRoot) => setDraft({ ...draft, renderRoot })} />
+          {!changed ? <p data-explorer-path={workspace.resolved.render}>本批图集 <code>{workspace.resolved.render}</code></p> : null}
           <details>
             <summary>相对于工作区的输出目录</summary>
             {Object.entries(draft.paths).map(([key, value]) => (
               <label className="ui-field" key={key}><span className="ui-field__label">{PATH_LABELS[key as keyof typeof PATH_LABELS]}</span>
-                <input value={value} onChange={(event) => setDraft({ ...draft, paths: { ...draft.paths, [key]: event.target.value } })} />
+                <input value={value} disabled={key === "renders" && Boolean(draft.renderRoot?.trim())}
+                  onChange={(event) => setDraft({ ...draft, paths: { ...draft.paths, [key]: event.target.value } })} />
               </label>
             ))}
           </details>
@@ -102,19 +128,22 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
           {!changed ? (["noobai", "anima"] as const).map((format) => (
             <div key={format} className="lora-review__model">
               <strong>{LABELS[format]} · {workspace.status.exported[format] ? "训练集已交接" : "待导出"}</strong>
-              <p>{workspace.resolved.datasets[format]}</p>
+              <p data-explorer-path={workspace.resolved.datasets[format]}>{workspace.resolved.datasets[format]}</p>
               {workspace.status.exported[format] ? <button type="button" disabled={busy || workspace.machine.id !== workspace.assignment.train}
-                onClick={() => void run(async () => setPrepared(await galleryApi.prepareLoraWorkspaceTraining(workspace.folder, format)))}>
+                onClick={() => void run(async () => {
+                  setPrepared(undefined);
+                  setPrepared(await galleryApi.prepareLoraWorkspaceTraining(workspace.folder, format, workspace.revision));
+                })}>
                 校验并接收训练集
               </button> : null}
             </div>
           )) : null}
-          {prepared ? <div role="status">
-            <p>{prepared.count} 张校验通过</p>
-            <p>本机训练配置 <code>{prepared.datasetConfig}</code></p>
-            <p>权重输出目录 <code>{prepared.weightsDirectory}</code></p>
+          {!changed && prepared ? <div role="status">
+            <p>{LABELS[prepared.format]} · {prepared.count} 张校验通过</p>
+            <p data-explorer-path={prepared.datasetConfig}>本机训练配置 <code>{prepared.datasetConfig}</code></p>
+            <p data-explorer-path={prepared.weightsDirectory}>权重输出目录 <code>{prepared.weightsDirectory}</code></p>
           </div> : null}
-        </div>
+        </fieldset>
       ) : null}
       {error ? <p className="ui-error" role="alert">{error}</p> : null}
     </Dialog>

@@ -27,7 +27,7 @@ type UseBoxLabelKeyboardOptions = {
   trackCsrtForward: () => Promise<void>;
   duplicateFlow: BoxLabelDuplicateFlow;
   scheduleDraw: () => void;
-  save: () => Promise<void>;
+  save: () => Promise<boolean | void>;
   deleteSelectedBox: () => void;
   createFixedBoxFromShortcut: (slot: number) => void;
   disableMediaNavigationHotkeys?: boolean;

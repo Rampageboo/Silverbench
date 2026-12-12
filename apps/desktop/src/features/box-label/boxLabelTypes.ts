@@ -125,6 +125,7 @@ export type BoxLabelViewProps = {
   onMetadataChanged?: () => Promise<void>;
   onStatusText?: (text: string) => void;
   previewSourceName?: string;
+  previewSourcePath?: string;
   previewIndexText?: string;
   previewReviewLabel?: string;
   previewStatusItems?: string[];

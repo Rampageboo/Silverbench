@@ -1,13 +1,6 @@
 import type { ImagePoolItem } from "../../api";
 
-export type ImagePoolFilter =
-  | "all"
-  | "new"
-  | "unused"
-  | "used"
-  | "junk-detect"
-  | "junk-clf"
-  | "junk-both";
+export type ImagePoolFilter = "all" | "new" | "unused" | "used" | "junk-detect" | "junk-clf" | "junk-both";
 
 export type JunkScope = "detect" | "clf";
 export type HideJunkMode = "detect" | "clf" | "both" | null;
@@ -34,6 +27,9 @@ export type ImagePoolUiSession = {
 };
 
 export type DuplicateGroup = {
+  keeper?: string;
+  remove?: string[];
+  conflict?: boolean;
   filenames: string[];
   inMetadata?: string[];
   count: number;
@@ -41,6 +37,7 @@ export type DuplicateGroup = {
 };
 
 export type DuplicateScan = {
+  planId?: string;
   ok?: boolean;
   totalImages?: number;
   groupCount?: number;

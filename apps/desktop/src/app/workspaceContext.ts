@@ -26,7 +26,7 @@ export type WorkspaceContextValue = {
   setActiveTab: (tab: ToolTab) => Promise<boolean>;
   imageWorkspaceTab: ImageWorkspaceTab;
   setImageWorkspaceTab: (tab: ImageWorkspaceTab) => void;
-  openBoxLabel: (item: api.ImagePoolItem) => void;
+  openBoxLabel: (filename: string) => Promise<void>;
   poolLabelFocusFilename: string | null;
   clearPoolLabelFocus: () => void;
 };

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { workspaceAbsolute, WORKSPACE_PATHS } from "../../workspace/layout";
 import { useToast } from "../../components/useToast";
 import { IconRefresh } from "../../ui/icons";
 import {
@@ -15,6 +16,8 @@ import {
   applyDelta,
   frameAtTime,
   lowConfidenceFrames,
+  reviewFrames,
+  stepReviewFrame,
   referenceFrameForViewTime,
   statusLabel,
   viewFrameAt,
@@ -41,12 +44,19 @@ const POLL_MS = 1000;
  * it (drag keyframes, per-joint repair) and exports it. Every edit is applied by
  * the engine and saved at once; undo/redo walks the saved edit sessions.
  */
-export function MocapPage({ active, workspaceRoot, onReady }: Props) {
+export function MocapPage(props: Props) {
+  return <WorkspaceMocapPage key={props.workspaceRoot} {...props} />;
+}
+
+function WorkspaceMocapPage({ active, workspaceRoot, onReady }: Props) {
   const { showToast } = useToast();
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [takes, setTakes] = useState<Take[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [pose, setPose] = useState<PoseData | null>(null);
+  const [loadedPose, setPose] = useState<PoseData | null>(null);
+  const [poseOwner, setPoseOwner] = useState("");
+  const [poseError, setPoseError] = useState("");
+  const [poseAttempt, setPoseAttempt] = useState(0);
   const [comparisonVariant, setComparisonVariant] = useState<PoseVariant | null>(null);
   const [comparison, setComparison] = useState<PoseData | null>(null);
   const [issues, setIssues] = useState<TakeIssue[]>([]);
@@ -58,10 +68,13 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
   const [showLabels, setShowLabels] = useState(false);
   const [selectedJoint, setSelectedJoint] = useState<number | null>(null);
   const [creating, setCreating] = useState(false);
+  const [captureActions, setCaptureActions] = useState<string[]>([]);
+  const captureActionsRef = useRef(new Set<string>());
   const [editMode, setEditMode] = useState(false);
   const [curve, setCurve] = useState<CurvePreset>("smooth");
   const [exportFrames, setExportFrames] = useState<number[]>([]);
   const [exporting, setExporting] = useState(false);
+  const [blenderOutput, setBlenderOutput] = useState<{ takeId: string; path: string } | null>(null);
   // Multiview review: the views, the one shown (null = fused pose on the reference view), the overview grid.
   const [views, setViews] = useState<TakeView[]>([]);
   const [activeView, setActiveView] = useState<string | null>(null);
@@ -122,38 +135,66 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
     void refreshTakes();
   }, [active, refreshStatus, refreshTakes]);
 
-  // Follow a running capture; when it ends, the take list carries the result.
+  const runningTakeIds = JSON.stringify(
+    takes.filter((item) => ["capturing", "cancelling"].includes(item.capture.status)).map((item) => item.id)
+  );
   useEffect(() => {
-    if (!active || !capturing || !selectedId) return;
-    const timer = window.setInterval(async () => {
-      try {
-        const next = await mocapApi.take(workspaceRoot, selectedId);
-        setTakes((list) => list.map((item) => (item.id === next.id ? next : item)));
-      } catch {
-        // The next tick retries; a missing backend is shown by the shell.
+    const ids: string[] = JSON.parse(runningTakeIds);
+    if (!active || !ids.length) return;
+    let disposed = false;
+    let timer: number;
+    async function poll() {
+      const results = await Promise.allSettled(ids.map((id) => mocapApi.take(workspaceRoot, id)));
+      if (disposed) return;
+      const updates = new Map(
+        results.flatMap((result) => result.status === "fulfilled" ? [[result.value.id, result.value] as const] : [])
+      );
+      if (updates.size) {
+        setTakes((list) => list.map((item) => {
+          const next = updates.get(item.id);
+          const status = item.capture.status;
+          if (!next || (status !== "capturing" && status !== "cancelling")) return item;
+          if (status === "cancelling" && next.capture.status === "capturing") return item;
+          return next;
+        }));
       }
-    }, POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [active, capturing, selectedId, workspaceRoot]);
+      timer = window.setTimeout(() => void poll(), POLL_MS);
+    }
+    timer = window.setTimeout(() => void poll(), POLL_MS);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [active, runningTakeIds, workspaceRoot]);
 
-  const poseKey = take?.hasMotion ? `${take.id}|${take.edits?.updatedAt ?? ""}` : "";
+  useEffect(() => {
+    if (!active) videoRef.current?.pause();
+  }, [active]);
+
+  const poseKey = take?.hasMotion && !capturing ? `${take.id}|${take.edits?.updatedAt ?? ""}` : "";
+  const pose = poseOwner === poseKey ? loadedPose : null;
   useEffect(() => {
     setPose(null);
+    setPoseError("");
     setIssues([]);
+    setViews([]);
     setSelectedJoint(null);
     if (!poseKey || !take) return;
     let cancelled = false;
     mocapApi
       .pose(workspaceRoot, take.id)
-      .then((data) => !cancelled && setPose(data))
-      .catch((error) =>
-        showToast(error instanceof Error ? error.message : String(error), { variant: "error" })
-      );
+      .then((data) => {
+        if (cancelled) return;
+        setPoseOwner(poseKey);
+        setPose(data);
+      })
+      .catch((error) => {
+        if (!cancelled) setPoseError(error instanceof Error ? error.message : String(error));
+      });
     mocapApi
       .issues(workspaceRoot, take.id)
       .then((list) => !cancelled && setIssues(list))
       .catch(() => undefined);
-    setViews([]);
     if (take.mode === "multiview") {
       mocapApi
         .views(workspaceRoot, take.id)
@@ -165,7 +206,7 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
     };
     // take is read through poseKey; refetch only when the take or its edits change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [poseKey, workspaceRoot, showToast]);
+  }, [poseKey, poseAttempt, workspaceRoot]);
 
   useEffect(() => {
     setComparison(null);
@@ -174,9 +215,9 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
     mocapApi
       .pose(workspaceRoot, take.id, comparisonVariant)
       .then((data) => !cancelled && setComparison(data))
-      .catch((error) =>
-        showToast(error instanceof Error ? error.message : String(error), { variant: "error" })
-      );
+      .catch((error) => {
+        if (!cancelled) showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+      });
     return () => {
       cancelled = true;
     };
@@ -184,6 +225,8 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
   }, [poseKey, comparisonVariant, workspaceRoot, showToast]);
 
   useEffect(() => {
+    videoRef.current?.pause();
+    setPlaying(false);
     setFrame(0);
     setTime(0);
     setRange(null);
@@ -221,7 +264,7 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
       let next = view
         ? referenceFrameForViewTime(view, seconds, pose.times.length)
         : frameAtTime(pose.times, seconds);
-      if (loop && range && (next > range.last || next < range.first)) {
+      if (loop && range && videoRef.current && !videoRef.current.paused && (next > range.last || next < range.first)) {
         next = range.first;
         if (videoRef.current) videoRef.current.currentTime = videoTimeAt(next);
       }
@@ -236,9 +279,13 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
     if (!element) return;
     if (element.paused) {
       if (loop && range && (frame < range.first || frame >= range.last)) seek(range.first);
-      void element.play();
+      void element.play().catch((error) => {
+        if (!(error instanceof DOMException && error.name === "AbortError")) {
+          showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+        }
+      });
     } else element.pause();
-  }, [loop, range, frame, seek]);
+  }, [loop, range, frame, seek, showToast]);
 
   const toggleExportFrame = useCallback((target: number) => {
     setExportFrames((current) =>
@@ -257,6 +304,14 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
     [frame]
   );
 
+  const lowConfidence = useMemo(() => (pose ? lowConfidenceFrames(pose) : []), [pose]);
+  const flaggedFrames = useMemo(
+    () => reviewFrames(frameCount, issues.map((issue) => issue.frame), lowConfidence, pose?.inferred.map(([f]) => f) ?? []),
+    [frameCount, issues, lowConfidence, pose]
+  );
+  const previousFlagged = stepReviewFrame(flaggedFrames, frame, -1);
+  const nextFlagged = stepReviewFrame(flaggedFrames, frame, 1);
+
   // Studio shortcuts: Space, ←/→, Shift+←/→, I/O, L.
   useEffect(() => {
     if (!active || !pose) return;
@@ -266,15 +321,24 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
         return;
       const key = event.key.toLowerCase();
       if (event.ctrlKey || event.metaKey) {
+        if (!dragAllowed) return;
         if (key === "z" && !event.shiftKey) editor.undo();
         else if (key === "y" || (key === "z" && event.shiftKey)) editor.redo();
         else return;
         event.preventDefault();
         return;
       }
-      if (event.altKey) return;
+      if (event.altKey) {
+        const targetFrame = key === "arrowleft" ? previousFlagged : key === "arrowright" ? nextFlagged : null;
+        if (targetFrame !== null) {
+          event.preventDefault();
+          seek(targetFrame);
+        }
+        return;
+      }
+      if (key === " " && target?.closest("button, [role=button], a")) return;
       if (key === " ") togglePlay();
-      else if (key === "delete") editor.change((current) => deleteKeyframe(current, frame));
+      else if (key === "delete" && dragAllowed) editor.change((current) => deleteKeyframe(current, frame));
       else if (key === "b") toggleExportFrame(frame);
       else if (key === "arrowleft") seek(frame - (event.shiftKey ? 10 : 1));
       else if (key === "arrowright") seek(frame + (event.shiftKey ? 10 : 1));
@@ -286,9 +350,8 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, pose, frame, range, seek, togglePlay, setRangeStart, setRangeEnd, editor, toggleExportFrame]);
-
-  const lowConfidence = useMemo(() => (pose ? lowConfidenceFrames(pose) : []), [pose]);
+  }, [active, pose, frame, range, seek, togglePlay, setRangeStart, setRangeEnd, editor, toggleExportFrame,
+    previousFlagged, nextFlagged, dragAllowed]);
   const marks = useMemo(
     () => ({
       issues: [...new Set(issues.map((issue) => issue.frame))],
@@ -322,7 +385,9 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
         format: "blender",
         frames: exportFrames
       });
-      showToast(`Exported ${result.relativePath}`, { variant: "success" });
+      const path = workspaceAbsolute(workspaceRoot, result.path);
+      setBlenderOutput({ takeId: take.id, path });
+      showToast(`Exported ${result.relativePath}`, { variant: "success", explorerPath: path });
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
     } finally {
@@ -363,30 +428,19 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
     ];
   }, [pose, overview, views, frame, referenceVideo]);
 
-  async function startCapture(id: string) {
+  async function runCaptureAction(id: string, request: () => Promise<Take>) {
+    const pending = captureActionsRef.current;
+    if (pending.has(id)) return;
+    pending.add(id);
+    setCaptureActions([...pending]);
     try {
-      const next = await mocapApi.capture(workspaceRoot, id);
+      const next = await request();
       setTakes((list) => list.map((item) => (item.id === next.id ? next : item)));
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
-    }
-  }
-
-  async function updateRoi(id: string, roi: [number, number, number, number] | null) {
-    try {
-      const next = await mocapApi.updateOptions(workspaceRoot, id, { roi });
-      setTakes((list) => list.map((item) => (item.id === next.id ? next : item)));
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
-    }
-  }
-
-  async function cancelCapture(id: string) {
-    try {
-      const next = await mocapApi.cancel(workspaceRoot, id);
-      setTakes((list) => list.map((item) => (item.id === next.id ? next : item)));
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+    } finally {
+      pending.delete(id);
+      setCaptureActions([...pending]);
     }
   }
 
@@ -399,7 +453,7 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
       <header className="mc-head">
         <h1 className="mc-title">Motion capture</h1>
         {take ? (
-          <span className="mc-muted">
+          <span className="mc-muted" data-explorer-path={workspaceAbsolute(workspaceRoot, `${WORKSPACE_PATHS.mocap}/${take.id}`)}>
             {take.name} · {statusLabel(take)}
           </span>
         ) : null}
@@ -423,14 +477,19 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
         </button>
       </header>
       <aside className="mc-left">
-        <TakeList takes={takes} selectedId={selectedId} onSelect={setSelectedId} />
+        <TakeList workspaceRoot={workspaceRoot} takes={takes} selectedId={selectedId} onSelect={setSelectedId} />
         <section className="mc-section">
           <h2 className="ui-eyebrow">This computer</h2>
           <EnvironmentPanel status={status} onRefresh={refreshStatus} />
         </section>
       </aside>
       <main className="mc-center">
-        {take && take.hasMotion ? (
+        {take && poseKey && !pose ? (
+          <div className="mc-empty" role={poseError ? "alert" : "status"}>
+            {poseError || "Loading motion…"}
+            {poseError ? <button type="button" onClick={() => setPoseAttempt((value) => value + 1)}>Retry</button> : null}
+          </div>
+        ) : take && poseKey ? (
           <>
             <div className="mc-stage-tools">
               <label className="mc-check">
@@ -500,6 +559,7 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
               />
             ) : (
               <MocapStage
+                key={view ? `${take.id}:view:${view.id}` : `${take.id}:fused`}
                 workspaceRoot={workspaceRoot}
                 video={view ? view.video : referenceVideo}
                 videoRef={videoRef}
@@ -527,6 +587,9 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
               range={range}
               loop={loop}
               marks={marks}
+              previousFlagged={previousFlagged}
+              nextFlagged={nextFlagged}
+              canPlay={!overview}
               onSeek={seek}
               onTogglePlay={togglePlay}
               onSetRangeStart={setRangeStart}
@@ -542,16 +605,17 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
           <CapturePanel
             workspaceRoot={workspaceRoot}
             take={take}
-            onStart={() => void startCapture(take.id)}
-            onCancel={() => void cancelCapture(take.id)}
-            onRoi={(roi) => void updateRoi(take.id, roi)}
+            pending={captureActions.includes(take.id)}
+            onStart={() => void runCaptureAction(take.id, () => mocapApi.capture(workspaceRoot, take.id))}
+            onCancel={() => void runCaptureAction(take.id, () => mocapApi.cancel(workspaceRoot, take.id))}
+            onRoi={(roi) => void runCaptureAction(take.id, () => mocapApi.updateOptions(workspaceRoot, take.id, { roi }))}
           />
         ) : (
           <div className="mc-empty">Select or create a capture</div>
         )}
       </main>
       <aside className="mc-right">
-        {take?.hasMotion ? (
+        {take && poseKey && pose ? (
           <>
             <section className="mc-section mc-section--grow">
               <h2 className="ui-eyebrow">3D view</h2>
@@ -604,6 +668,7 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
               <h2 className="ui-eyebrow">Export</h2>
               <ExportPanel workspaceRoot={workspaceRoot} take={take} range={range} />
               <BlenderFramesPanel
+                outputPath={blenderOutput?.takeId === take.id ? blenderOutput.path : undefined}
                 frames={exportFrames}
                 frame={frame}
                 range={range}
@@ -632,7 +697,7 @@ export function MocapPage({ active, workspaceRoot, onReady }: Props) {
             setCreating(false);
             setTakes((list) => [created, ...list]);
             setSelectedId(created.id);
-            if (start) void startCapture(created.id);
+            if (start) void runCaptureAction(created.id, () => mocapApi.capture(workspaceRoot, created.id));
           }}
         />
       ) : null}

@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 
 from backend import gallery_lora_workspace as workspace
+from backend.gallery_character_dataset import default_render_output
 from backend.gallery_library import GalleryError, GalleryLibrary, TRAINING_RENDER_SOURCE
 
 
@@ -74,3 +75,47 @@ def test_export_and_verify_handoff_on_assigned_training_machine(pilot, tmp_path,
     (pilot / "datasets/v001/anima/shot.atxt").write_text("changed", encoding="utf-8")
     with pytest.raises(GalleryError, match="changed after export"):
         workspace.prepare_training(str(pilot), "anima")
+
+
+def test_workspace_can_put_only_render_output_on_shared_drive(pilot, tmp_path, monkeypatch):
+    share = tmp_path / "WD-Frames"
+    share.mkdir()
+    monkeypatch.setenv("YWB_GALLERY_RENDER_ROOT", str(share))
+    before = workspace.inspect_workspace(str(pilot))
+    paths = before["document"]["paths"]
+    after = workspace.save_workspace(str(pilot), before["revision"], {"renderRoot": str(share / "Eldreda")})
+    assert Path(after["resolved"]["render"]) == share / "Eldreda" / "v001"
+    assert Path(after["resolved"]["archive"]) == pilot / "archives" / "v001"
+    with pytest.raises(GalleryError, match="must be relative"):
+        workspace.save_workspace(str(pilot), after["revision"],
+                                 {"paths": {**paths, "archives": str(share / "archives")}})
+    with pytest.raises(GalleryError, match="shared render drive"):
+        workspace.save_workspace(str(pilot), after["revision"],
+                                 {"renderRoot": str(tmp_path / "different-disk")})
+
+
+def test_default_gallery_output_groups_by_character_and_allocates_a_new_batch(tmp_path, monkeypatch):
+    share = tmp_path / "WD-Frames"
+    monkeypatch.setenv("YWB_GALLERY_RENDER_ROOT", str(share))
+    model = tmp_path / "Varesa" / "Varesa-default" / "Varesa-default.blend"
+    first = default_render_output(model)
+    second = default_render_output(model)
+    assert first.parent == share / "Varesa"
+    assert first.name.startswith("default-") and first != second
+
+
+def test_custom_assignment_preserves_profiles_and_rejects_stale_nas_actions(pilot, monkeypatch):
+    monkeypatch.setattr(workspace, "current_machine", lambda: {"id": "4060", "gpu": "RTX 4060"})
+    previous = workspace.inspect_workspace(str(pilot))
+    assignment = {"prepare": "4060", "train": "4090"}
+    saved = workspace.save_workspace(str(pilot), previous["revision"], {"assignment": assignment})
+    assert saved["assignment"] == assignment
+    assert saved["document"]["profiles"]["split"] == previous["assignment"]
+    payload = {"workspaceFolder": str(pilot), "workspaceRevision": previous["revision"], "setup": {}}
+    with pytest.raises(GalleryError, match="changed"):
+        workspace.bind_render(payload)
+    with pytest.raises(GalleryError, match="changed"):
+        workspace.export_workspace(None, payload)
+    with pytest.raises(GalleryError, match="changed"):
+        workspace.prepare_training(str(pilot), "anima", previous["revision"])
+    assert workspace.bind_render({**payload, "workspaceRevision": saved["revision"]})["model"] == "demo.blend"

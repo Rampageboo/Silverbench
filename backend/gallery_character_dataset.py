@@ -2,23 +2,48 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from backend import gallery_character_render as renderer
-from backend.gallery_library import GalleryError, GalleryLibrary, TRAINING_RENDER_SOURCE
+from backend.gallery_library import GalleryError, GalleryLibrary, TRAINING_RENDER_SOURCE, _digest
 
 
 MARKER = ".silverbench-dataset.json"
+INSPECTION = "inspection-v2.json"
+VARESA_IRIS_SOURCE_SHA256 = "a465331ca295d1654b3169302ead726794508e7dc49742c89edfbaf425184026"
 
 
 def absolute(value, label):
     if not isinstance(value, str) or not (path := Path(value.strip()).expanduser()).is_absolute():
         raise GalleryError(f"Choose an absolute {label} path.")
     return path.resolve()
+
+
+def shared_render_root():
+    configured = os.environ.get("YWB_GALLERY_RENDER_ROOT")
+    if configured:
+        return absolute(configured, "shared render root")
+    return None
+
+
+def default_render_output(model):
+    root = shared_render_root()
+    if root is None:
+        return None
+    role = model.stem
+    prefix = model.parent.parent.name
+    form = ""
+    if prefix and role.startswith(prefix + "-"):
+        role, form = prefix, role[len(prefix) + 1:] + "-"
+    batch = f"{form}{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
+    return root / role / batch
 
 
 def model_candidates(folder):
@@ -79,7 +104,7 @@ def inspect(library: GalleryLibrary, payload: dict) -> dict:
         return {"files": files}
     model, cache = inspection_files(library, folder, name)
     cache.mkdir(parents=True, exist_ok=True)
-    inspection = cache / "inspection.json"
+    inspection = cache / INSPECTION
     if not inspection.is_file():
         blender = renderer._blender()
         if blender is None:
@@ -91,16 +116,69 @@ def inspect(library: GalleryLibrary, payload: dict) -> dict:
                                   cache / "inspection.log", None, None)
         finally:
             renderer._RENDER_LOCK.release()
-    rigs = json.loads(inspection.read_text(encoding="utf-8"))["rigs"]
+    inspected = json.loads(inspection.read_text(encoding="utf-8"))
+    rigs = inspected["rigs"]
     if not rigs:
         raise GalleryError("No visible character rig with native body Actions was found in the .blend.")
     saved = cache / "profile.json"
     preset = json.loads(saved.read_text(encoding="utf-8")) if saved.is_file() else known_preset(model, rigs)
     suggested = preset or (dict(rigs[0]["suggested"]) | {"toon": False, "trigger": trigger_for(model)})
+    active = next((item for item in rigs if item["name"] == suggested["rig"]), rigs[0])
+    if "aegisforge" in active:
+        policies = active["suggested"]["partTraining"]
+        saved_policies = suggested.get("partTraining", {})
+        suggested = {**suggested, "mask": "", "partTraining": {
+            part_id: saved_policies.get(part_id, policy) for part_id, policy in policies.items()
+        }}
+    default_output = default_render_output(model)
     return {
         "files": files, "model": name, "rigs": rigs, "setup": suggested,
+        "outputFolder": str(default_output) if default_output else None,
         "confirmed": preset is not None, "toonAvailable": renderer._toon_module() is not None,
+        "warning": inspected.get("warning"),
     }
+
+
+def part_setup(manifest, overrides, tag_overrides):
+    parts = manifest["parts"]
+    part_ids = {part["id"] for part in parts}
+    if any(not isinstance(values, dict) or set(values) - part_ids for values in (overrides, tag_overrides)):
+        raise GalleryError("Choose training policies and tags for inspected AegisForge parts only.")
+    groups = {}
+    resolved = []
+    for part in parts:
+        policy = overrides.get(part["id"], part["train"])
+        if policy not in ("toggle", "on", "off"):
+            raise GalleryError(f"Invalid training policy for {part['id']}.")
+        if group := part.get("group"):
+            groups.setdefault(group, []).append(policy)
+        tags = tag_overrides.get(part["id"], {})
+        if not isinstance(tags, dict) or set(tags) - {"tags_on", "tags_off"} or any(
+            not isinstance(values, list) or any(not isinstance(tag, str) or not tag.strip()
+                                                or any(sep in tag for sep in ",\r\n") for tag in values)
+            for values in tags.values()
+        ):
+            raise GalleryError(f"Use individual tags for AegisForge part {part['id']}.")
+        resolved.append({**part, "train": policy, **{
+            field: list(dict.fromkeys(tag.strip() for tag in values)) for field, values in tags.items()
+        }})
+    for group, policies in groups.items():
+        if "on" in policies and (policies.count("on") > 1 or "toggle" in policies):
+            raise GalleryError(f"Conflicting training policies in mutually exclusive group {group}.")
+    return {"aegisforge": {**manifest, "parts": resolved}, "partTags": tag_overrides,
+            "partTraining": {part["id"]: part["train"] for part in resolved}}
+
+
+def varesa_render_corrections(model, setup):
+    if ("aegisforge" not in setup or setup["rig"] != "Avatar_Girl_Catalyst_Varesa.001"
+            or model.stat().st_size != 280742108):
+        return {}
+    # This export fitted the irises too far into the eye white. Bind the
+    # workaround to its contents so a corrected AegisForge export skips it.
+    if _digest(model) != VARESA_IRIS_SOURCE_SHA256:
+        return {}
+    return {"irisOffset": {"mesh": "Body", "eyelids": "Face_Eye", "groups": ["+EyeBone L A02", "+EyeBone R A02"],
+                           "vertices": 122, "forwardMeters": .006}}
 
 
 def normalized_setup(model, supplied, rigs, baseline):
@@ -113,6 +191,10 @@ def normalized_setup(model, supplied, rigs, baseline):
     setup = {field: supplied.get(field, suggested.get(field, "")) for field in (
         "rig", "head", "detail", "left", "right", "mask", "faceMesh", "eyes", "landmarks"
     )}
+    if "aegisforge" in rig:
+        saved = baseline if baseline and baseline["rig"] == rig["name"] else {}
+        setup.update(mask="", **part_setup(rig["aegisforge"], supplied.get("partTraining", saved.get("partTraining", {})),
+                                            supplied.get("partTags", saved.get("partTags", {}))))
     for field in ("head", "detail", "left", "right"):
         value = setup[field]
         if not isinstance(value, str) or (value or field in ("head", "detail")) and value not in rig["bones"]:
@@ -141,14 +223,17 @@ def normalized_setup(model, supplied, rigs, baseline):
     unshaded = set(previous_shader.get("unshaded_meshes", []))
     unshaded.add(setup["eyes"])
     unshaded.add(setup["landmarks"])
+    toon_config = {"preset": previous_shader.get("preset", "normal lighting"),
+                   "outline_color": previous_shader.get("outline_color", [0.10, 0.065, 0.09]),
+                   "face_mesh": setup["faceMesh"], "unshaded_meshes": sorted(unshaded - {""})}
+    corrections = varesa_render_corrections(model, setup)
+    if corrections:
+        toon_config.update(face_light_bias=.85, body_cast=.3, hair_cast=0.0)
     return ({**setup, "outfitTrigger": outfit_trigger} if outfit_trigger else setup) | {
         "toon": toon, "trigger": trigger, "collection": baseline.get("collection") if same_rig else None,
         "excludeMeshes": baseline.get("excludeMeshes", []) if same_rig else [],
-        "maskCaption": mask_caption or "wearing an eye mask",
-        "toonConfig": {"preset": previous_shader.get("preset", "normal lighting"),
-                       "outline_color": previous_shader.get("outline_color", [0.10, 0.065, 0.09]),
-                       "face_mesh": setup["faceMesh"], "unshaded_meshes": sorted(unshaded - {""})},
-    }
+        "maskCaption": mask_caption or "wearing an eye mask", "toonConfig": toon_config,
+    } | corrections
 
 
 def start(library: GalleryLibrary, payload: dict) -> dict:
@@ -158,14 +243,16 @@ def start(library: GalleryLibrary, payload: dict) -> dict:
         payload = bind_render(payload)
     folder = absolute(payload.get("roleFolder"), "character folder")
     model, cache = inspection_files(library, folder, payload.get("model"))
-    file = cache / "inspection.json"
+    file = cache / INSPECTION
     if not file.is_file():
         raise GalleryError("Inspect the character folder first.")
     rigs = json.loads(file.read_text(encoding="utf-8"))["rigs"]
     saved = cache / "profile.json"
     baseline = json.loads(saved.read_text(encoding="utf-8")) if saved.is_file() else known_preset(model, rigs)
     setup = normalized_setup(model, payload.get("setup"), rigs, baseline)
-    output = absolute(payload.get("outputFolder"), "output folder")
+    chosen = payload.get("outputFolder")
+    default_output = default_render_output(model) if chosen in (None, "") else None
+    output = absolute(str(default_output) if default_output else chosen, "output folder")
     if output.is_relative_to(folder) or folder.is_relative_to(output):
         raise GalleryError("Choose an output folder separate from the source role package.")
     if output.exists():

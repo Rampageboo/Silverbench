@@ -48,6 +48,11 @@ const GalleryTool = lazy(async () => {
   };
 });
 
+const ModelLibraryTool = lazy(async () => {
+  const { ModelLibraryPage } = await import("../features/models/ModelLibraryPage");
+  return { default: (props: ToolPageProps) => <ModelLibraryPage active={props.active} onReady={props.onReady} /> };
+});
+
 const LoraTool = lazy(async () => {
   const { GalleryPage } = await import("../features/gallery/GalleryPage");
   return {
@@ -108,7 +113,7 @@ const AutoLabelTool = lazy(async () => {
 
 const CropTool = lazy(async () => {
   const module = await import("../features/crop/CropPage");
-  return { default: (props: ToolPageProps) => <module.CropPage onReady={props.onReady} /> };
+  return { default: (props: ToolPageProps) => <module.CropPage active={props.active} onReady={props.onReady} /> };
 });
 
 const MaskCleanupTool = lazy(async () => {
@@ -129,6 +134,7 @@ const TOOL_COMPONENTS: Record<ToolTab, WorkbenchToolDefinition["component"]> = {
   orchestrate: UiOrchestratorTool,
   classes: ClassesTool,
   gallery: GalleryTool,
+  models: ModelLibraryTool,
   lora: LoraTool,
   "lora-labels": LoraTool,
   "lora-train": LoraTool,
@@ -148,4 +154,3 @@ export const WORKBENCH_TOOL_DEFINITIONS: readonly WorkbenchToolDefinition[] = AL
   ...tool,
   component: TOOL_COMPONENTS[tool.tab]
 }));
-

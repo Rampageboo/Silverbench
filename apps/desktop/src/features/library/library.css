@@ -182,6 +182,12 @@
     font-size: var(--fs-sm);
   }
 
+  .ov-export__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+
   .ov-export__warnings {
     flex-basis: 100%;
     margin: 0;

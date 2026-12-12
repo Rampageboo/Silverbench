@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commitNumberDraft, updateVideoCaptureSegment } from "./videoCaptureDomain";
+import { captureSegmentsFromManifest, commitNumberDraft, updateVideoCaptureSegment } from "./videoCaptureDomain";
 
 const segment = { start: 2, end: 8, interval: 1 };
 
@@ -32,5 +32,18 @@ describe("commitNumberDraft", () => {
   it("enforces bounds only when the edit is committed", () => {
     expect(commitNumberDraft("0", 1, 0.001)).toBe(0.001);
     expect(commitNumberDraft("12", 1, 0, 10)).toBe(10);
+  });
+});
+
+describe("captureSegmentsFromManifest", () => {
+  it("exports enabled workspace ranges in seconds within the current video", () => {
+    expect(captureSegmentsFromManifest([
+      { startMs: 1400, endMs: 4300, enabled: true },
+      { startMs: 1000, endMs: 2000, enabled: false },
+      { startMs: 4500, endMs: 7200, enabled: true }
+    ], 5, 0.25)).toEqual([
+      { start: 1.4, end: 4.3, interval: 0.25 },
+      { start: 4.5, end: 5, interval: 0.25 }
+    ]);
   });
 });

@@ -9,6 +9,7 @@ import bpy
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 
+from aegis_parts import read_parts
 
 BONE_PATH = re.compile(r'^pose\.bones\["([^"]+)"\]')
 
@@ -95,27 +96,39 @@ def suggested_setup(rig, meshes):
 
 
 def inspect_scene():
+    scene = bpy.context.scene
+    manifest, warning = read_parts(scene.get("aegisforge"), {obj.name for obj in scene.objects if obj.type == "MESH"})
     rigs = []
-    for rig in bpy.context.scene.objects:
+    for rig in scene.objects:
         if rig.type != "ARMATURE" or not rig.visible_get():
             continue
         objects = related_objects(rig)
         meshes = sorted(obj.name for obj in objects if obj.type == "MESH" and obj.visible_get())
+        if manifest is not None:
+            declared = {mesh for part in manifest["parts"] for mesh in part["meshes"]}
+            meshes = sorted((set(meshes) | declared) - set(manifest["hidden_meshes"]))
         actions = list(catalogue(rig))
         count = sum(not a["overlay"] for a in actions)
         if meshes and count:
-            rigs.append({"name": rig.name, "bones": sorted(rig.pose.bones.keys()), "meshes": meshes,
-                         "actions": count, "overlays": len(actions) - count, "suggested": suggested_setup(rig, meshes)})
-    return sorted(rigs, key=lambda item: (-item["actions"], item["name"]))
+            suggested = suggested_setup(rig, meshes)
+            item = {"name": rig.name, "bones": sorted(rig.pose.bones.keys()), "meshes": meshes,
+                    "actions": count, "overlays": len(actions) - count, "suggested": suggested}
+            if manifest is not None:
+                item["aegisforge"] = manifest
+                suggested.update(mask="", partTraining={part["id"]: part["train"] for part in manifest["parts"]})
+            rigs.append(item)
+    return {"rigs": sorted(rigs, key=lambda item: (-item["actions"], item["name"])), "warning": warning}
 
 
 class ClipSession:
-    def __init__(self, renderer, subjects, mask):
+    def __init__(self, renderer, subjects, mask, parts=()):
         self.renderer = renderer
-        self.subjects = subjects
+        self.subjects = sorted(set(subjects) | set(renderer.part_objects.values()), key=lambda obj: obj.name) if parts else subjects
         self.mask = renderer.part_objects.get(mask)
-        self.transforms = [(obj, obj.matrix_basis.copy()) for obj in subjects if obj != renderer.rig]
-        self.shapes = {obj.data.shape_keys for obj in renderer.meshes if obj.data.shape_keys}
+        self.parts = parts
+        self.transforms = [(obj, obj.matrix_basis.copy()) for obj in self.subjects if obj != renderer.rig]
+        meshes = renderer.meshes | set(renderer.part_objects.values()) if parts else renderer.meshes
+        self.shapes = {obj.data.shape_keys for obj in meshes if obj.data.shape_keys}
         self.current = None
 
     def select(self, entry):
@@ -156,6 +169,19 @@ class ClipSession:
             self.renderer.meshes.add(self.mask)
         else:
             self.renderer.meshes.discard(self.mask)
+
+    def show_parts(self, states):
+        for part in self.parts:
+            show = states[part["id"]]
+            for mesh in part["meshes"]:
+                obj = self.renderer.part_objects[mesh]
+                obj.hide_render = not show
+                obj.hide_viewport = False
+                obj.hide_set(not show)
+                if show:
+                    self.renderer.meshes.add(obj)
+                else:
+                    self.renderer.meshes.discard(obj)
 
 
 def eyes_closed(eye):

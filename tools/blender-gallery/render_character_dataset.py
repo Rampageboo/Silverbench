@@ -21,6 +21,7 @@ from character_catalogue import (
     ClipSession, catalogue, eye_hits, eyes_closed, face_pitch, inspect_scene, pick_bone,
     related_objects, representative_frame,
 )
+from aegis_parts import baseline_states, pair_states, renderer_visibility, verify_parts
 from native_action import NativeActionRenderer
 from native_toon import NativeToon
 from render_actions import digest, read_completed, render_one, relocate_record
@@ -136,14 +137,18 @@ def caption_for(entry, setup, rule, shot, mask_caption):
         parts.append(outfit)
     if mask_caption:
         parts.append(mask_caption)
+    parts.extend(shot.get("part_tags", []))
     return ", ".join(parts) + "."
 
 
-def run_shot(session, output, scratch, entry, setup, common, frame, stem, rule, show=False, mask_caption=None, seed=None):
+def run_shot(session, output, scratch, entry, setup, common, frame, stem, rule, show=False,
+             mask_caption=None, seed=None, *, part_states=None):
     r = session.renderer
     seed = seed or stem
     recipe = common | {"blender_action": entry["name"], "action_slot": entry["slot"], "frame": frame,
                        "camera": stem, "rule": rule, "seed": seed, "mask_requested": show}
+    if part_states is not None:
+        recipe["part_states"] = part_states
     review = output / "review"
     name = stem + ".png"
     candidates = (review / name,) if entry["overlay"] else (output / name, review / name)
@@ -154,13 +159,18 @@ def run_shot(session, output, scratch, entry, setup, common, frame, stem, rule, 
             accepted = prior["shot"]["qa"]["accepted"] and not entry["overlay"]
             if prior["file"] == name and accepted == (png.parent == output):
                 return png, prior, True
-    session.show_mask(show)
+    if part_states is None:
+        session.show_mask(show)
+    else:
+        session.show_parts(part_states)
     with TemporaryDirectory(prefix="frame-", dir=scratch) as temp:
         folder = Path(temp)
         pending = folder / "frame.png"
         shot = render_one(r.scene, lambda: r.prepare_shot(frame, rule, seed), rule, pending, r.camera)
         if session.mask is not None and shot["rendered_parts"][session.mask.name] != show:
             raise RuntimeError("The animated mask did not match the requested part state")
+        if part_states is not None:
+            verify_parts(session.parts, part_states, shot)
         keep = shot["qa"]["accepted"] and not entry["overlay"]
         dest = (output if keep else review) / name
         caption = caption_for(entry, setup, rule, shot, mask_caption) if not entry["overlay"] else None
@@ -177,19 +187,55 @@ def run_shot(session, output, scratch, entry, setup, common, frame, stem, rule, 
         return dest, record, False
 
 
-def keep_mask_pair(frames, output):
-    if all(path.parent == output for path, _, _ in frames):
+def keep_mask_pair(frames, output, *, require_difference=False):
+    identical = require_difference and len({record["sha256"] for _, record, _ in frames}) == 1
+    if not identical and all(path.parent == output for path, _, _ in frames):
         return frames
     result = []
     for path, record, reused in frames:
         if path.parent == output:
-            record["shot"]["qa"]["issues"].append("paired-view-failed")
+            issue = "part-state-not-visible" if identical else "paired-view-failed"
+            record["shot"]["qa"]["issues"].append(issue)
             record["shot"]["qa"]["accepted"] = False
             atomic_json(path.with_suffix(".json"), record)
             relocate_record(path, output / "review")
             path = output / "review" / path.name
         result.append((path, record, reused))
     return result
+
+
+def part_view(renderer, part, setup, scale):
+    name = part.get("name_zh") or part["id"]
+    kind = part.get("kind")
+    if kind in ("face", "head"):
+        neck = pick_bone(renderer.rig.pose.bones.keys(), ("neck", "首", "颈")) or setup["detail"]
+        pitch = face_pitch(renderer)
+        return detail("face" if kind == "face" else "head", [setup["head"], neck], scale,
+                      [-10, 10], [pitch - 3, pitch + 3], .31 if kind == "face" else .48, head=True)
+    anchor = setup["detail"]
+    if kind == "hand":
+        anchor = pick_bone(renderer.rig.pose.bones.keys(), ("rhand", "handr", "righthand", "右手首")) or anchor
+    yaw = [143, 158] if kind == "back" or part["id"] == "cape" else [22, 32]
+    return detail(name, [anchor, anchor], scale, yaw, [4, 12], .85 if kind in ("outer", "back") else .53)
+
+
+def plan_part_pair(session, part, setup, scale, index, frame, key, accepted):
+    from shot_planner import alternative_frames, plan_shot
+
+    states = pair_states(session.parts, baseline_states(session.parts), part)
+    group = f"part-{index + 1}-{part['id']}"
+    views = [f"{group}-{label}" for label in ("off", "on")]
+    rejected = []
+    for candidate in alternative_frames(frame, session.renderer.frame_range):
+        session.renderer.scene.frame_set(candidate)
+        rule = part_view(session.renderer, part, setup, scale)
+        seed = f"{key}_{group}"
+        pair = [plan_shot(session, candidate, rule, key, view, accepted, seed=seed,
+                          fixed_frame=True, part_states=value) for view, value in zip(views, states)]
+        if not any(plan.get("skipped") for plan in pair):
+            return list(zip(views, states, pair)), None
+        rejected.extend(attempt for plan in pair for attempt in plan["alternatives"])
+    return [], {"view": group, "skipped": "no distinct matched view for both part states", "alternatives": rejected}
 
 
 def good_receipt(receipt, output, signature, entry):
@@ -213,6 +259,9 @@ def good_receipt(receipt, output, signature, entry):
 def render_dataset(request):
     scene = bpy.context.scene
     settings = request["setup"]
+    declared = settings.get("aegisforge")
+    parts = declared["parts"] if declared is not None else []
+    baseline = baseline_states(parts) if declared is not None else None
     model = Path(request["model"])
     output = Path(request["output"])
     root_rig = scene.objects.get(settings["rig"])
@@ -277,11 +326,12 @@ def render_dataset(request):
             if settings["left"] and settings["right"]:
                 native["facing_bones"] = [settings["left"], settings["right"]]
             native["exclude_meshes"] = settings["excludeMeshes"]
-            visibility = {settings["mask"]: True} if settings["mask"] else {}
+            visibility = renderer_visibility(settings, native)
             r = NativeActionRenderer(native, {"blender_action": first["name"], "action_slot": first["slot"]}, visibility)
             if settings["toon"]:
-                r.toon = NativeToon(Path(request["toonModule"]), settings["toonConfig"], r.meshes)
-            clip = ClipSession(r, related_objects(root_rig, native.get("collection")), settings["mask"])
+                meshes = r.meshes | set(r.part_objects.values()) if declared is not None else r.meshes
+                r.toon = NativeToon(Path(request["toonModule"]), settings["toonConfig"], meshes)
+            clip = ClipSession(r, related_objects(root_rig, native.get("collection")), settings["mask"], parts)
             heights = [(root_rig.matrix_world @ bone.head_local).z for bone in root_rig.data.bones]
             height = settings.get("heightMeters") or max(.01, max(heights) - min(heights))
             scale = height / 1.35
@@ -289,6 +339,8 @@ def render_dataset(request):
         try:
             clip.select(entry)
             clip.show_mask(False)
+            if baseline is not None:
+                clip.show_parts(baseline)
             frame = representative_frame(r, scene.objects.get(settings["eyes"]))
             r.scene.frame_set(frame)
             common = {"signature": signature, "overlay": entry["overlay"]}
@@ -300,17 +352,18 @@ def render_dataset(request):
             plans = {}
             current_plans = []
 
-            def render_view(view, rule, selected_frame, *, show=False, caption=None, seed=None, plan=None):
+            def render_view(view, rule, selected_frame, *, show=False, caption=None, seed=None, plan=None, part_states=baseline):
                 if planning_enabled and not entry["overlay"]:
                     plan = plan or plan_shot(clip, selected_frame, rule, key, view, accepted_plans + current_plans,
-                                             show=show, seed=seed)
+                                             show=show, seed=seed, part_states=part_states)
                     plans[view] = plan
                     if plan.get("skipped"):
                         return None
                     selected_frame, rule, stem, seed = (plan[field] for field in ("frame", "rule", "stem", "seed"))
                 else:
                     stem = f"{key}_{selected_frame:04d}_{view}"
-                result = run_shot(clip, output, scratch, entry, settings, common, selected_frame, stem, rule, show, caption, seed)
+                result = run_shot(clip, output, scratch, entry, settings, common, selected_frame, stem, rule,
+                                  show, caption, seed, part_states=part_states)
                 if plan is not None and result[0].parent == output:
                     plan["accepted"] = True
                     current_plans.append((stem, plan["fingerprint"]))
@@ -324,7 +377,25 @@ def render_dataset(request):
                 if item := render_view("detail-torso", torso, frame):
                     saved.append(item)
             face_frame = None
-            if not entry["overlay"]:
+            if not entry["overlay"] and declared is not None:
+                for part_index, part in enumerate(parts):
+                    if part["train"] != "toggle":
+                        continue
+                    variants, skipped = plan_part_pair(clip, part, settings, scale, part_index, frame, key,
+                                                       accepted_plans + current_plans)
+                    if skipped:
+                        plans[skipped["view"]] = skipped
+                        continue
+                    frames = [render_view(view, plan["rule"], plan["frame"], plan=plan, part_states=value)
+                              for view, value, plan in variants]
+                    paired = keep_mask_pair(frames, output, require_difference=True)
+                    if not all(path.parent == output for path, _, _ in paired):
+                        stems = {path.stem for path, _, _ in paired}
+                        current_plans = [item for item in current_plans if item[0] not in stems]
+                        for view, _, _ in variants:
+                            plans[view].pop("accepted", None)
+                    saved.extend(paired)
+            elif not entry["overlay"]:
                 face_seed = key + "_face"
                 variants = (("eyes-visible", False, "eyes fully visible"), ("mask-on", True, settings["maskCaption"]))
                 face_plans, duplicate_faces = {}, []
@@ -395,7 +466,7 @@ def main():
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
     bpy.ops.wm.open_mainfile(filepath=str(args.model), use_scripts=False)
     if args.inspect:
-        atomic_json(args.inspect, {"rigs": inspect_scene()})
+        atomic_json(args.inspect, inspect_scene())
     else:
         render_dataset(json.loads(args.request.read_text(encoding="utf-8")))
 

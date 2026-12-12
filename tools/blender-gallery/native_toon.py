@@ -23,9 +23,13 @@ class NativeToon:
                 role = "eyes" if base is not None and base.name in unshaded_materials else mesh_role
                 key = (base, role)
                 if key not in converted:
+                    hair = base is not None and "hair" in base.name.lower()
+                    cast = config.get("body_cast", 1.0)
                     converted[key] = self.adapt_material(base, role, group, shadow,
                                                          hair_highlight=config.get("hair_highlight", 1.0),
-                                                         preserve_eye_colors=config.get("preserve_eye_colors", False))
+                                                         preserve_eye_colors=config.get("preserve_eye_colors", False),
+                                                         body_cast=config.get("hair_cast", cast) if hair else cast,
+                                                         face_light_bias=config.get("face_light_bias", .30))
                 material = converted[key]
                 if material is not None:
                     slot.link = "OBJECT"
@@ -43,7 +47,8 @@ class NativeToon:
         print(f"[gallery] Toon {self.toon['GROUP']}: {count} native material variants", flush=True)
 
     @staticmethod
-    def adapt_material(source, role, group, shadow, *, hair_highlight=1.0, preserve_eye_colors=False):
+    def adapt_material(source, role, group, shadow, *, hair_highlight=1.0, preserve_eye_colors=False,
+                       body_cast=1.0, face_light_bias=.30):
         if source is None or source.node_tree is None:
             return None
         output = next((n for n in source.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
@@ -67,8 +72,8 @@ class NativeToon:
             else:
                 cel.inputs[name].default_value = source_input.default_value
         cel.inputs["Shadow Mult"].default_value = (1, 1, 1, 1) if role == "eyes" else shadow
-        cel.inputs["Offset"].default_value = {"eyes": 2.0, "face": 0.30}.get(role, 0.0)
-        cel.inputs["Cast"].default_value = 1.0 if role == "body" else 0.0
+        cel.inputs["Offset"].default_value = {"eyes": 2.0, "face": face_light_bias}.get(role, 0.0)
+        cel.inputs["Cast"].default_value = body_cast if role == "body" else 0.0
         cel.inputs["Face Sphere"].default_value = float(role == "face")
         cel.inputs["Skin"].default_value = float(role == "face")
         cel.inputs["Hair"].default_value = hair_highlight if role == "body" and "hair" in source.name.lower() else 0.0

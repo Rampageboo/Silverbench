@@ -12,7 +12,7 @@ from backend.gallery_inference import RETIRED_PIXAI_MODEL_ID, PIXAI_V10_MODEL_ID
 from backend.gallery_library import DATASET_MARKER, TRAINING_RENDER_SOURCE, GalleryError, GalleryLibrary
 from backend.gallery_prompts import assemble_prompts
 from backend.gallery_training import training_problems
-from backend.gallery_training_preflight import grouped_split
+from backend.gallery_training_preflight import grouped_split, preflight, similar_pairs
 
 
 @pytest.fixture
@@ -163,3 +163,33 @@ def test_validation_split_keeps_actions_and_near_duplicates_together():
     assert set(plan.values()) == {"train", "validation"}
     with pytest.raises(GalleryError, match="action metadata"):
         grouped_split(shots + [{"id": "unknown", "action": None}], near, .2, "owner-seed")
+
+
+def test_similarity_index_matches_exhaustive_search_with_five_bit_changes():
+    import random
+    from itertools import combinations
+
+    rng = random.Random(145)
+    hashes = [rng.getrandbits(64) for _ in range(60)]
+    hashes += [value ^ sum(1 << bit for bit in rng.sample(range(64), 5)) for value in hashes]
+    hashes += [0, 0, sum(1 << bit for bit in (0, 11, 22, 33, 44, 55))]
+    items = [{"id": i, "image": {"hash": value, "aspect": 1, "sample": bytes([100]), "alpha": bytes([255])}}
+             for i, value in enumerate(hashes)]
+    expected = [(i, j) for i, j in combinations(range(len(hashes)), 2) if (hashes[i] ^ hashes[j]).bit_count() <= 5]
+    for key, value in (("aspect", 1.25), ("sample", bytes([110])), ("alpha", bytes([240]))):
+        items.append({"id": len(items), "image": {**items[0]["image"], key: value}})
+    items.append({"id": "missing", "image": None})
+    assert similar_pairs(items) == expected
+
+
+def test_preflight_returns_exact_ready_selection_and_open_reviews(batch, monkeypatch):
+    lib, path, digest, _ = batch
+    scan(lib, path.parent)
+    monkeypatch.setattr("backend.gallery_training_preflight.installed_training_models", lambda _: (None, None))
+    lib.edit_asset(digest, {"userEdits": {"positive": "fox, walking"}})
+    request = {"ids": [digest], "options": {"trigger": "fox"}}
+    assert preflight(lib, request)["readyIds"] == [digest]
+    lib.update_lora_review_flag(digest, "fix-tags", "bad pose")
+    blocked = preflight(lib, request)
+    assert blocked["readyIds"] == []
+    assert blocked["findings"][0]["issues"] == ["Open review: fix-tags — bad pose"]

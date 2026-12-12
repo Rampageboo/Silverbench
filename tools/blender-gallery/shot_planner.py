@@ -89,12 +89,15 @@ def duplicate_of(candidate, accepted):
     return None
 
 
-def plan_shot(session, frame, rule, key, view, accepted, *, show=False, seed=None, fixed_frame=False):
+def plan_shot(session, frame, rule, key, view, accepted, *, show=False, seed=None, fixed_frame=False, part_states=None):
     renderer = session.renderer
     scene = renderer.scene
     scene.render.resolution_x, scene.render.resolution_y = rule["size"]
     scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1
-    session.show_mask(show)
+    if part_states is None:
+        session.show_mask(show)
+    else:
+        session.show_parts(part_states)
     side = "-" if view in ("side", "rear") and sum(rule["yaw"]) < 0 else "+"
     group = f"{view}{side}:{rule.get('part', 'body')}:{int(show)}"
     frames = [frame] if fixed_frame else alternative_frames(frame, renderer.frame_range)

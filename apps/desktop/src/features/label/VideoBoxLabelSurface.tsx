@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ensureVideoProxy, saveVideoFrame, videoSourceUrl } from "../video/videoCaptureApi";
 import { useVideoSampling, type SamplingMode } from "../video/useVideoSampling";
@@ -729,6 +730,7 @@ export function VideoBoxLabelSurface({
     previewIndexText: previewMediaIndexText,
     previewReviewLabel,
     previewStatusItems,
+    previewSourcePath: workspaceRoot && currentVideoPath ? workspaceAbsolute(workspaceRoot, currentVideoPath) : "",
     videoUrlOverride: nativeVideoUrl,
     videoPlaybackTime: playbackTime,
     videoSeekTime: playbackTime,

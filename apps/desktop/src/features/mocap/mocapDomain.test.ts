@@ -8,6 +8,8 @@ import {
   lowConfidenceFrames,
   makeProjection,
   referenceFrameForViewTime,
+  reviewFrames,
+  stepReviewFrame,
   viewFrameAt,
   viewTimeAt,
   worldPoint
@@ -125,5 +127,22 @@ describe("multiview time mapping", () => {
     expect(referenceFrameForViewTime(view, 0.2, 4)).toBe(1); // view frame 2 is between 1.5 and 2.5
     expect(referenceFrameForViewTime(view, 0.4, 4)).toBe(3);
     expect(referenceFrameForViewTime({ ...view, sourceFrameAtReference: [] }, 0.2, 4)).toBe(2);
+  });
+});
+
+describe("flagged frame navigation", () => {
+  it("combines review sources into sorted unique frames inside the take", () => {
+    expect(reviewFrames(9, [7, 1, 3], [3, 4, 8], [7, 9, -1, 4.5])).toEqual([1, 3, 4, 7, 8]);
+  });
+
+  it("steps to the closest strict neighbour and stops at both ends", () => {
+    const frames = [1, 3, 4, 7, 8];
+    expect(stepReviewFrame(frames, 5, -1)).toBe(4);
+    expect(stepReviewFrame(frames, 4, -1)).toBe(3);
+    expect(stepReviewFrame(frames, 4, 1)).toBe(7);
+    expect(stepReviewFrame(frames, 0, 1)).toBe(1);
+    expect(stepReviewFrame(frames, 1, -1)).toBeNull();
+    expect(stepReviewFrame(frames, 8, 1)).toBeNull();
+    expect(stepReviewFrame([], 0, 1)).toBeNull();
   });
 });

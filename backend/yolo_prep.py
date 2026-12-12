@@ -3,9 +3,11 @@ from __future__ import annotations
 import random
 import re
 import shutil
+from collections import Counter
 from pathlib import Path
 
-from .dataset_merge import IMAGE_EXTENSIONS, unique_path
+from .atomic_write import write_text_atomic
+from .dataset_merge import IMAGE_EXTENSIONS
 
 TOP_LEVEL_YAML_KEY = re.compile(r"^([\w-]+)\s*:\s*(.*)$")
 DEFAULT_TRAIN = "images/train"
@@ -50,26 +52,19 @@ def prepare_classification_validation_split(root: Path, ratio: float = 0.15, see
 
     rng = random.Random(seed)
     ratio = clamp_ratio(ratio)
-    moved: list[str] = []
     per_class: dict[str, int] = {}
-    val_dir.mkdir(parents=True, exist_ok=True)
-
+    moves: list[tuple[Path, Path]] = []
     for class_name, images in samples_by_class.items():
         candidates = images[:]
         rng.shuffle(candidates)
-        target_count = max(1, round(len(candidates) * ratio))
-        if len(candidates) > 1:
-            target_count = min(target_count, len(candidates) - 1)
-        else:
-            target_count = 0
+        target_count = min(len(candidates) - 1, max(1, round(len(candidates) * ratio)))
         per_class[class_name] = target_count
         for source in candidates[:target_count]:
-            rel = source.relative_to(train_dir / class_name)
-            target = val_dir / class_name / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            moved.append(target.relative_to(root).as_posix())
+            target = val_dir / source.relative_to(train_dir)
+            moves.append((source, target))
 
+    move_files(moves)
+    moved = [target.relative_to(root).as_posix() for _, target in moves]
     cleanup_empty_dirs(train_dir)
     return {
         "ok": bool(moved),
@@ -110,14 +105,26 @@ def prepare_validation_split(root: Path, ratio: float = 0.15, seed: int = 1337) 
             "moved": 0,
         }
 
+    images = sorted(
+        path for path in image_train.rglob("*")
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+    )
+    conflicts = shared_image_stems(image_train, images)
+    if conflicts:
+        return {
+            "ok": False,
+            "reason": "shared_label_stem",
+            "message": "Multiple training images share a label stem. Resolve the filename conflicts before splitting.",
+            "moved": 0,
+            "failures": conflicts,
+        }
+
     samples = []
-    for image_path in sorted(path for path in image_train.rglob("*") if path.suffix.lower() in IMAGE_EXTENSIONS):
+    for image_path in images:
         rel = image_path.relative_to(image_train)
         label_path = (label_train / rel).with_suffix(".txt")
-        if not label_path.exists():
-            continue
-        classes = classes_in_label(label_path)
-        samples.append({"image": image_path, "label": label_path, "rel": rel, "classes": classes})
+        if label_path.is_file():
+            samples.append((rel, classes_in_label(label_path)))
 
     if not samples:
         return {
@@ -127,60 +134,57 @@ def prepare_validation_split(root: Path, ratio: float = 0.15, seed: int = 1337) 
             "moved": 0,
         }
 
-    class_ids = sorted({class_id for sample in samples for class_id in sample["classes"]})
-    target_count = max(1, round(len(samples) * clamp_ratio(ratio)))
-    target_count = min(len(samples), max(target_count, len(class_ids)))
+    ratio = clamp_ratio(ratio)
+    target_count = min(len(samples) - 1, max(1, round(len(samples) * ratio)))
+    class_counts = Counter(class_id for _, classes in samples for class_id in classes)
+    uncovered = set(class_counts)
+    random.Random(seed).shuffle(samples)
+    remaining = dict(samples)
+    chosen = []
 
-    rng = random.Random(seed)
-    chosen: list[dict] = []
-    chosen_ids: set[int] = set()
-    uncovered = set(class_ids)
-    candidates = samples[:]
-    rng.shuffle(candidates)
-
-    while uncovered:
-        best = max(candidates, key=lambda sample: len(sample["classes"] & uncovered))
-        coverage = best["classes"] & uncovered
-        if not coverage:
+    # Prefer class coverage, but keep at least one example of each class in train.
+    while uncovered and len(chosen) < target_count:
+        eligible = (rel for rel, classes in remaining.items() if all(class_counts[c] > 1 for c in classes))
+        rel = max(eligible, key=lambda candidate: len(remaining[candidate] & uncovered), default=None)
+        if rel is None or not (remaining[rel] & uncovered):
             break
-        chosen.append(best)
-        chosen_ids.add(id(best))
-        uncovered -= coverage
-        candidates = [sample for sample in candidates if id(sample) not in chosen_ids]
-        if not candidates:
-            break
+        classes = remaining.pop(rel)
+        chosen.append(rel)
+        class_counts.subtract(classes)
+        uncovered.difference_update(classes)
 
-    remaining = [sample for sample in samples if id(sample) not in chosen_ids]
-    rng.shuffle(remaining)
-    for sample in remaining:
+    for rel, classes in remaining.items():
         if len(chosen) >= target_count:
             break
-        chosen.append(sample)
-        chosen_ids.add(id(sample))
+        if all(class_counts[c] > 1 for c in classes):
+            chosen.append(rel)
+            class_counts.subtract(classes)
 
-    image_val.mkdir(parents=True, exist_ok=True)
-    label_val.mkdir(parents=True, exist_ok=True)
-    moved = []
-    for sample in chosen:
-        image_target = image_val / sample["rel"]
-        label_target = (label_val / sample["rel"]).with_suffix(".txt")
-        image_target.parent.mkdir(parents=True, exist_ok=True)
-        label_target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(sample["image"]), str(image_target))
-        shutil.move(str(sample["label"]), str(label_target))
-        moved.append(sample["rel"].as_posix())
+    if not chosen:
+        return {
+            "ok": False,
+            "reason": "no_images_moved",
+            "message": "A validation split would leave train empty or remove its last example of a class.",
+            "moved": 0,
+        }
+
+    moves = []
+    for rel in chosen:
+        moves.append((image_train / rel, image_val / rel))
+        moves.append(((label_train / rel).with_suffix(".txt"), (label_val / rel).with_suffix(".txt")))
+    move_files(moves)
 
     cleanup_empty_dirs(image_train)
     cleanup_empty_dirs(label_train)
     result = {
         "ok": True,
         "reason": "created",
-        "message": f"Moved {len(moved)} image/label pair(s) to val.",
-        "moved": len(moved),
+        "message": f"Moved {len(chosen)} image/label pair(s) to val.",
+        "moved": len(chosen),
         "totalTrainPairsBefore": len(samples),
-        "ratio": clamp_ratio(ratio),
-        "classes": class_ids,
-        "movedImages": moved,
+        "ratio": ratio,
+        "classes": sorted(class_counts),
+        "movedImages": [rel.as_posix() for rel in chosen],
     }
     return attach_data_yaml_update(root, result)
 
@@ -232,50 +236,55 @@ def move_detect_val_back_to_train(root: Path) -> dict:
             "failures": failures,
         }
 
+    conflicts = shared_image_stems(image_val, images)
+    if conflicts:
+        return {
+            "ok": False,
+            "message": "Multiple validation images share a label stem. Resolve the filename conflicts before moving them.",
+            **stats,
+            "failures": conflicts,
+        }
+
+    occupied = {
+        path.relative_to(folder).with_suffix("").as_posix().casefold()
+        for folder, extensions in ((image_train, IMAGE_EXTENSIONS), (label_train, {".txt"}))
+        for path in folder.rglob("*")
+        if path.is_file() and path.suffix.lower() in extensions
+    }
+    paired_stems = {image.relative_to(image_val).with_suffix("").as_posix().casefold() for image in images}
+
     for source_image in images:
         stats["scanned"] += 1
         rel = source_image.relative_to(image_val)
         source_label = (label_val / rel).with_suffix(".txt")
-        dest_image = image_train / rel
-        renamed = dest_image.exists()
-        if renamed:
-            dest_image = unique_path(dest_image)
-        dest_image.parent.mkdir(parents=True, exist_ok=True)
+        candidate = reserve_stem(rel, occupied)
+        moves = [(source_image, image_train / candidate)]
+        has_label = source_label.is_file()
+        if has_label:
+            moves.append((source_label, (label_train / candidate).with_suffix(".txt")))
         try:
-            shutil.move(str(source_image), str(dest_image))
-            stats["moved"] += 1
-            if renamed:
-                stats["renamed"] += 1
-            if source_label.is_file():
-                dest_label = label_train / rel.parent / f"{dest_image.stem}.txt"
-                if dest_label.exists():
-                    dest_label = unique_path(dest_label)
-                dest_label.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(source_label), str(dest_label))
-                stats["labelsMoved"] += 1
-        except Exception as error:
+            move_files(moves)
+        except OSError as error:
             stats["failed"] += 1
             failures.append(f"images/val/{rel.as_posix()}: {error}")
+            continue
+        stats["moved"] += 1
+        stats["renamed"] += int(candidate != rel)
+        stats["labelsMoved"] += int(has_label)
 
     if label_val.is_dir():
-        for source_label in sorted(label_val.rglob("*.txt")):
-            if not source_label.is_file():
+        for source_label in sorted(label_val.rglob("*")):
+            if not source_label.is_file() or source_label.suffix.lower() != ".txt":
                 continue
             rel = source_label.relative_to(label_val)
-            has_image = any((image_val / rel).with_suffix(ext).is_file() for ext in IMAGE_EXTENSIONS)
-            if has_image:
+            if rel.with_suffix("").as_posix().casefold() in paired_stems:
                 continue
-            dest_label = label_train / rel
-            renamed = dest_label.exists()
-            if renamed:
-                dest_label = unique_path(dest_label)
-            dest_label.parent.mkdir(parents=True, exist_ok=True)
+            candidate = reserve_stem(rel, occupied)
             try:
-                shutil.move(str(source_label), str(dest_label))
+                move_files([(source_label, label_train / candidate)])
                 stats["labelsMoved"] += 1
-                if renamed:
-                    stats["renamed"] += 1
-            except Exception as error:
+                stats["renamed"] += int(candidate != rel)
+            except OSError as error:
                 stats["failed"] += 1
                 failures.append(f"labels/val/{rel.as_posix()}: {error}")
 
@@ -295,8 +304,53 @@ def move_detect_val_back_to_train(root: Path) -> dict:
     }
 
 
+def shared_image_stems(folder: Path, images: list[Path]) -> list[str]:
+    by_stem: dict[str, list[str]] = {}
+    for path in images:
+        relative = path.relative_to(folder)
+        stem = relative.with_suffix("").as_posix().casefold()
+        by_stem.setdefault(stem, []).append(relative.as_posix())
+    return [", ".join(paths) for paths in by_stem.values() if len(paths) > 1]
+
+
+def reserve_stem(relative: Path, occupied: set[str]) -> Path:
+    candidate = relative
+    suffix = 1
+    while candidate.with_suffix("").as_posix().casefold() in occupied:
+        candidate = relative.with_name(f"{relative.stem}_{suffix}{relative.suffix}")
+        suffix += 1
+    occupied.add(candidate.with_suffix("").as_posix().casefold())
+    return candidate
+
+
+def move_files(moves: list[tuple[Path, Path]]) -> None:
+    completed = []
+    try:
+        for source, destination in moves:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                raise FileExistsError(f"Destination already exists: {destination}")
+            shutil.move(str(source), str(destination))
+            completed.append((source, destination))
+    except OSError as error:
+        rollback_errors = []
+        for source, destination in reversed(completed):
+            try:
+                if source.exists():
+                    raise FileExistsError(f"Original path already exists: {source}")
+                shutil.move(str(destination), str(source))
+            except OSError as rollback_error:
+                rollback_errors.append(f"{destination}: {rollback_error}")
+        if rollback_errors:
+            raise OSError(f"{error}. Could not restore: " + ", ".join(rollback_errors)) from error
+        raise
+
+
 def attach_data_yaml_update(root: Path, result: dict) -> dict:
-    yaml_result = ensure_data_yaml(root)
+    try:
+        yaml_result = ensure_data_yaml(root)
+    except OSError as error:
+        yaml_result = {"ok": False, "message": f"Could not update data.yaml: {error}"}
     result["dataYaml"] = yaml_result
     if yaml_result.get("ok") and yaml_result.get("updated"):
         result["message"] = f"{result['message']} Updated data.yaml ({', '.join(yaml_result['updated'])})."
@@ -391,7 +445,7 @@ def ensure_data_yaml(root: Path) -> dict:
         insert_yaml_key(lines, "path", root.as_posix(), [])
 
     if updated or not yaml_path.exists():
-        yaml_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        write_text_atomic(yaml_path, "\n".join(lines).rstrip() + "\n")
 
     return {
         "ok": True,
@@ -411,7 +465,7 @@ def classes_in_label(path: Path) -> set[int]:
             continue
         try:
             classes.add(int(float(parts[0])))
-        except ValueError:
+        except (OverflowError, ValueError):
             continue
     return classes
 

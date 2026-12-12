@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listDatasetFiles } from "../../api";
 import { useWorkspace } from "../../app/useWorkspace";
@@ -34,7 +35,7 @@ import {
 import type { SmartCropSettings } from "./smartCropPlans";
 import "./crop.css";
 
-type CropPageProps = { onReady?: () => void };
+type CropPageProps = { active?: boolean; onReady?: () => void };
 
 function queueSummary(queue: CropQueueState) {
   if (!queue.items.length) return "Use Send to Crop from Review, or right-click a class in Filter.";
@@ -60,7 +61,7 @@ function queueSummary(queue: CropQueueState) {
     .join("\n");
 }
 
-export function CropPage({ onReady }: CropPageProps) {
+export function CropPage({ active = true, onReady }: CropPageProps) {
   const { workspaceRoot, chooseWorkspaceFolder } = useWorkspace();
   const { showToast } = useToast();
   const runWithConfirm = useRunWithConfirm();
@@ -99,40 +100,68 @@ export function CropPage({ onReady }: CropPageProps) {
     [showToast]
   );
 
-  const refreshQueue = useCallback(async () => {
-    if (!workspaceRoot.trim()) {
-      setQueue(emptyCropQueue());
-      return;
-    }
-    setQueue(await readCropQueue(workspaceRoot));
-  }, [workspaceRoot]);
+  const previewRevision = useRef(0);
+  const [previewing, setPreviewing] = useState(false);
+  const [queueLoading, setQueueLoading] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    async function load() {
-      if (!workspaceRoot.trim()) {
-        onReady?.();
-        return;
-      }
-      try {
-        const info = await loadCropWorkspace(workspaceRoot);
-        if (cancelled) return;
-        if (!inputRoot) setInputRoot(info.clfDataset || info.detectDataset || "");
-        if (!outputRoot) setOutputRoot(defaultBatchCropOutput(info.root));
-        if (!datasetRoot) setDatasetRoot(info.detectDataset || "");
-        setStatus(`Workspace: ${info.name || info.root}`);
-        await refreshQueue();
-      } catch (err) {
-        if (!cancelled) showError(err);
-      } finally {
-        if (!cancelled) onReady?.();
-      }
+    setInputRoot("");
+    setOutputRoot("");
+    setDatasetRoot("");
+    setDatasetPairs([]);
+    setLabelCache(new Map());
+    setClassNames(new Map());
+    setClassAnchors({});
+    setCurrentIndex(0);
+    setQueue(emptyCropQueue());
+    setStatus("Choose folders");
+    setSmartLog("Open a detect dataset to preview smart crops.");
+    if (!workspaceRoot.trim()) {
+      onReady?.();
+      return;
     }
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, [workspaceRoot, inputRoot, outputRoot, datasetRoot, onReady, refreshQueue, showError]);
+    void loadCropWorkspace(workspaceRoot).then((info) => {
+      if (cancelled) return;
+      setInputRoot((current) => current || info.clfDataset || info.detectDataset || "");
+      setOutputRoot((current) => current || defaultBatchCropOutput(info.root));
+      setStatus(`Workspace: ${info.name || info.root}`);
+    }).catch((error) => {
+      if (!cancelled) showError(error);
+    }).finally(() => {
+      if (!cancelled) onReady?.();
+    });
+    return () => { cancelled = true; };
+  }, [workspaceRoot, onReady, showError]);
+
+  // Dataset Review can enqueue images while this panel is kept mounted.
+  useEffect(() => {
+    if (!active || !workspaceRoot) {
+      setQueueLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setQueueLoading(true);
+    void readCropQueue(workspaceRoot).then((next) => {
+      if (!cancelled) setQueue(next);
+    }).catch((error) => {
+      if (!cancelled) {
+        setQueue(emptyCropQueue());
+        showError(error);
+      }
+    }).finally(() => {
+      if (!cancelled) setQueueLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [active, workspaceRoot, showError]);
+
+  useEffect(() => {
+    previewRevision.current += 1;
+    setPreviewing(false);
+    const canvas = previewCanvasRef.current;
+    if (canvas) canvas.width = 0;
+    return () => { previewRevision.current += 1; };
+  }, [datasetPairs, currentIndex, smartSettings]);
 
   const queueClasses = useMemo(() => {
     const names = new Set(queue.items.map((item) => item.className || "(unknown)"));
@@ -244,8 +273,15 @@ export function CropPage({ onReady }: CropPageProps) {
 
   async function clearQueue() {
     const next = emptyCropQueue();
-    setQueue(next);
-    if (workspaceRoot.trim()) await saveCropQueue(workspaceRoot, next);
+    setQueueLoading(true);
+    try {
+      if (workspaceRoot.trim()) await saveCropQueue(workspaceRoot, next);
+      setQueue(next);
+    } catch (error) {
+      showError(error);
+    } finally {
+      setQueueLoading(false);
+    }
   }
 
   async function renderSmartPreview(index = currentIndex) {
@@ -256,24 +292,25 @@ export function CropPage({ onReady }: CropPageProps) {
       labelPath: pair.labelPath,
       boxes: labelCache.get(pair.imagePath) || []
     };
-    const plans = await previewSmartCropPlans(datasetRoot, smartPair, smartSettings);
-    const canvas = previewCanvasRef.current;
-    if (!canvas) return;
-    const base64 = await import("../../api").then((api) => api.readFileBase64(datasetRoot, pair.imagePath));
-    const blob = await fetch(`data:image/jpeg;base64,${base64}`).then((r) => r.blob());
-    const bitmap = await createImageBitmap(blob);
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const ctx = canvas.getContext("2d");
-    if (ctx) drawSmartCropPreview(ctx, bitmap, bitmap.width, bitmap.height, plans);
-    bitmap.close();
-    setSmartLog(
-      plans.length
-        ? plans
-            .map((plan, i) => `crop ${i + 1}: ${plan.rect.w}x${plan.rect.h}, ${plan.boxes.length} box(es)`)
-            .join("\n")
-        : "Preview: no valid crop for this image."
-    );
+    const revision = ++previewRevision.current;
+    setPreviewing(true);
+    try {
+      await previewSmartCropPlans(datasetRoot, smartPair, smartSettings, (bitmap, plans) => {
+        const canvas = previewCanvasRef.current;
+        if (!canvas || revision !== previewRevision.current) return;
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext("2d");
+        if (ctx) drawSmartCropPreview(ctx, bitmap, bitmap.width, bitmap.height, plans);
+        setSmartLog(plans.length
+          ? plans.map((plan, i) => `crop ${i + 1}: ${plan.rect.w}x${plan.rect.h}, ${plan.boxes.length} box(es)`).join("\n")
+          : "Preview: no valid crop for this image.");
+      });
+    } catch (error) {
+      if (revision === previewRevision.current) showError(error);
+    } finally {
+      if (revision === previewRevision.current) setPreviewing(false);
+    }
   }
 
   async function applySmartCrop() {
@@ -328,7 +365,9 @@ export function CropPage({ onReady }: CropPageProps) {
   }
 
   const currentPair = datasetPairs[currentIndex];
-  const labeledCount = datasetPairs.filter((pair) => (labelCache.get(pair.imagePath) || []).length).length;
+  const previewPath = datasetRoot && currentPair ? workspaceAbsolute(datasetRoot, currentPair.imagePath) : undefined;
+  const labeledCount = useMemo(() => datasetPairs.filter((pair) => labelCache.get(pair.imagePath)?.length).length,
+    [datasetPairs, labelCache]);
 
   return (
     <main className="crop-workspace">
@@ -354,7 +393,7 @@ export function CropPage({ onReady }: CropPageProps) {
               <button
                 type="button"
                 onClick={() => void clearQueue()}
-                disabled={pending || !queue.items.length}
+                disabled={pending || queueLoading || !queue.items.length}
               >
                 Clear Queue
               </button>
@@ -362,7 +401,7 @@ export function CropPage({ onReady }: CropPageProps) {
             <LogPanel>{queueSummary(queue)}</LogPanel>
           </div>
           <div className="train-grid">
-            <label>
+            <label data-explorer-path={outputRoot || undefined}>
               Output
               <input
                 value={outputRoot}
@@ -406,7 +445,7 @@ export function CropPage({ onReady }: CropPageProps) {
             <button
               type="button"
               onClick={() => void runQueueCrop()}
-              disabled={pending || !queue.items.length}
+              disabled={pending || queueLoading || !queue.items.length}
             >
               Run Queue Crop
             </button>
@@ -420,7 +459,7 @@ export function CropPage({ onReady }: CropPageProps) {
           <details className="batch-crop-advanced">
             <summary>Import from folder</summary>
             <div className="train-grid" style={{ marginTop: 8 }}>
-              <label>
+              <label data-explorer-path={inputRoot || undefined}>
                 Input
                 <input
                   value={inputRoot}
@@ -477,7 +516,7 @@ export function CropPage({ onReady }: CropPageProps) {
       <section className="panel">
         <div className="panel-header">
           <span>Smart Crop YOLO Dataset</span>
-          <span className="status">
+          <span className="status" data-explorer-path={datasetRoot || undefined}>
             {datasetRoot ? `${labeledCount}/${datasetPairs.length} labeled` : "No dataset loaded"}
           </span>
         </div>
@@ -545,7 +584,7 @@ export function CropPage({ onReady }: CropPageProps) {
               >
                 Prev
               </button>
-              <span className="status">{currentPair.imagePath}</span>
+              <span className="status" data-explorer-path={previewPath}>{currentPair.imagePath}</span>
               <button
                 type="button"
                 onClick={() => setCurrentIndex((i) => Math.min(datasetPairs.length - 1, i + 1))}
@@ -559,7 +598,7 @@ export function CropPage({ onReady }: CropPageProps) {
             <button
               type="button"
               onClick={() => void renderSmartPreview()}
-              disabled={!datasetRoot || !currentPair || smartRunning}
+              disabled={!datasetRoot || !currentPair || smartRunning || previewing}
             >
               Preview Current
             </button>
@@ -567,7 +606,7 @@ export function CropPage({ onReady }: CropPageProps) {
               className="primary"
               type="button"
               onClick={() => void applySmartCrop()}
-              disabled={!datasetRoot || smartRunning}
+              disabled={!labeledCount || smartRunning || pending}
             >
               Apply Dataset
             </button>
@@ -582,7 +621,7 @@ export function CropPage({ onReady }: CropPageProps) {
               Stop
             </button>
           </div>
-          <div className="smart-crop-preview-wrap">
+          <div className="smart-crop-preview-wrap" data-explorer-path={previewPath}>
             <canvas ref={previewCanvasRef} className="smart-crop-preview-canvas" />
           </div>
           <div className="crop-tool-log">{smartLog}</div>

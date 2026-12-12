@@ -1,6 +1,6 @@
 /** Primary navigation tabs visible in the redesigned sidebar. */
 export type LoraTab = "lora" | "lora-labels" | "lora-train";
-export type PrimaryTab = "home" | "gallery" | LoraTab | "library" | "classes" | "label" | "orchestrate";
+export type PrimaryTab = "home" | "gallery" | "models" | LoraTab | "library" | "classes" | "label" | "orchestrate";
 
 /** Tool pages reached from the sidebar groups and the command palette. */
 export type ToolPageTab =
@@ -48,6 +48,13 @@ export const PRIMARY_NAV_TOOLS: readonly WorkbenchTool[] = [
     keepAlive: true,
     heavy: true,
     requiresWorkspace: false,
+    navPrimary: true
+  },
+  {
+    tab: "models",
+    label: "模型库",
+    group: "primary",
+    keepAlive: true,
     navPrimary: true
   },
   {

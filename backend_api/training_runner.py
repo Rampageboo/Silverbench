@@ -9,6 +9,7 @@ import asyncio
 import itertools
 import os
 import shlex
+import sys
 from collections import deque
 from dataclasses import dataclass, field
 from typing import AsyncGenerator, Deque, Optional
@@ -17,6 +18,44 @@ from typing import AsyncGenerator, Deque, Optional
 # logging) cannot grow memory without bound. Older lines are dropped; the total
 # produced count is tracked separately so SSE clients stay correctly positioned.
 _MAX_BUFFERED_LINES = 5000
+
+# Run the pinned console entry point from the same environment as the backend.
+# Isolated mode keeps current-directory files and PYTHONPATH out of its imports.
+_ULTRALYTICS_CLI = '''\
+import sys
+try:
+    from ultralytics.cfg import entrypoint
+except ModuleNotFoundError as exc:
+    if exc.name != "ultralytics":
+        raise
+    print("[error] Ultralytics is not installed in Silverbench's Python runtime.", file=sys.stderr)
+    sys.exit(127)
+sys.exit(entrypoint())
+'''
+
+
+def _split_command(command: str) -> list[str]:
+    if os.name != "nt":
+        return shlex.split(command)
+    # Match Python's Windows subprocess argv encoding when the UI puts a
+    # quoted value after "key=", such as data="C:/My Dataset/data.yaml".
+    import ctypes
+    from ctypes import wintypes
+
+    parser = ctypes.windll.shell32.CommandLineToArgvW
+    parser.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+    parser.restype = ctypes.POINTER(wintypes.LPWSTR)
+    free = ctypes.windll.kernel32.LocalFree
+    free.argtypes = (ctypes.c_void_p,)
+    free.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    parsed = parser(command, ctypes.byref(count))
+    if not parsed:
+        raise ValueError("Windows could not parse the YOLO command.")
+    try:
+        return [parsed[i] for i in range(count.value)]
+    finally:
+        free(parsed)
 
 
 @dataclass
@@ -58,14 +97,13 @@ async def start(command: str) -> dict:
     if not stripped:
         return {"ok": False, "reason": "empty", "message": "Command is empty."}
 
-    # shlex.split with posix=False preserves Windows-style quoted args
     try:
-        args = shlex.split(stripped, posix=os.name != "nt")
+        args = _split_command(stripped)
     except ValueError as exc:
         return {"ok": False, "reason": "parse_error", "message": str(exc)}
 
-    exe_name = os.path.splitext(os.path.basename(args[0]))[0].lower()
-    if exe_name not in {"yolo"}:
+    exe_name = args[0].lower()
+    if exe_name not in {"yolo", "yolo.exe"}:
         return {
             "ok": False,
             "reason": "disallowed",
@@ -76,12 +114,17 @@ async def start(command: str) -> dict:
 
     async def _run() -> None:
         try:
-            env = {**os.environ, "PYTHONUNBUFFERED": "1"}
             proc = await asyncio.create_subprocess_exec(
-                *args,
+                sys.executable,
+                "-I",
+                "-u",
+                "-X",
+                "utf8",
+                "-c",
+                _ULTRALYTICS_CLI,
+                *args[1:],
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=env,
             )
             _state.process = proc
             assert proc.stdout is not None
@@ -91,11 +134,11 @@ async def start(command: str) -> dict:
             _state.exit_code = await proc.wait()
         except FileNotFoundError:
             _state.append_line(
-                f"[error] '{args[0]}' not found. "
-                "Is YOLO (ultralytics) installed in the active Python environment?"
+                "[error] Silverbench's Python executable could not be found. "
+                "Repair or reinstall the application's Python runtime."
             )
             _state.exit_code = 127
-            _state.error = "executable_not_found"
+            _state.error = "python_executable_not_found"
         except Exception as exc:
             _state.append_line(f"[error] {exc}")
             _state.exit_code = -1
@@ -129,22 +172,24 @@ async def stream_output() -> AsyncGenerator[str, None]:
     early lines may have been evicted; when that happens we skip forward to the
     oldest line still retained instead of re-reading a shifted list by index.
     """
+    # An active SSE session must not switch to a newer job.
+    state = _state
     sent = 0
     while True:
-        produced = _state.produced
-        buffered = len(_state.lines)
+        produced = state.produced
+        buffered = len(state.lines)
         oldest_retained = produced - buffered  # absolute index of lines[0]
         if sent < oldest_retained:
             sent = oldest_retained
         if sent < produced:
             start = sent - oldest_retained
-            for line in itertools.islice(list(_state.lines), start, None):
+            for line in itertools.islice(list(state.lines), start, None):
                 safe = line.replace("\r", "").replace("\n", " ")
                 yield f"data: {safe}\n\n"
                 sent += 1
 
-        if not _state.running and sent >= _state.produced:
-            code = _state.exit_code if _state.exit_code is not None else -1
+        if not state.running and sent >= state.produced:
+            code = state.exit_code if state.exit_code is not None else -1
             yield f"event: done\ndata: {code}\n\n"
             return
 

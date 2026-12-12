@@ -158,7 +158,8 @@ export function CharacterRenderDialog({
         <div className="gal-character-render">
           <div className="gal-character-render__preview" aria-busy={Boolean(pending)}>
             {!pending && preview?.key === key ? (
-              <img src={preview.url} alt={`渲染预览 · ${profile.label} · ${action.label} · 第 ${frame} 帧`} />
+              <img src={preview.url} alt={`渲染预览 · ${profile.label} · ${action.label} · 第 ${frame} 帧`}
+                data-explorer-render={`${preview.result.renderId}/${preview.result.action}/${preview.result.filename}`} />
             ) : (
               <span role="status">{pending ? "Blender 后台渲染中…" : "渲染预览可检查当前部件和机位。"}</span>
             )}

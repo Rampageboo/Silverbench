@@ -91,6 +91,12 @@ describe("labelPathFor and findPairs", () => {
     expect(labelPathFor("images/train/a.jpg", filePaths, "")).toBe("labels/train/a.txt");
   });
 
+  it("keeps a missing split label separate from an existing namesake", () => {
+    const paths = new Set(["labels/train/a.txt", "labels/val/a.txt", "labels/a.txt"]);
+    expect(labelPathFor("images/val/nested/a.jpg", paths, "")).toBe("labels/val/nested/a.txt");
+    expect(labelPathFor("images/test/a.jpg", paths, "")).toBe("labels/test/a.txt");
+  });
+
   it("builds detect pairs with label paths", () => {
     const pairs = findPairs(filePaths, "detect");
     const trainPair = pairs.find((pair) => pair.imagePath === "images/train/a.jpg");

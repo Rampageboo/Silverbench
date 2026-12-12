@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { workspaceAbsolute, WORKSPACE_PATHS } from "../../workspace/layout";
 import { useToast } from "../../components/useToast";
 import { mocapApi, type EngineStatus, type ExportRequest, type Take, type TakeIssue } from "./mocapApi";
 import { ISSUE_REASONS, STAGE_LABELS, formatDuration, frameRuns, statusLabel } from "./mocapDomain";
@@ -6,10 +7,12 @@ import type { FrameRange } from "./MocapTimeline";
 import { PersonFrame } from "./PersonFrame";
 
 export function TakeList({
+  workspaceRoot,
   takes,
   selectedId,
   onSelect
 }: {
+  workspaceRoot: string;
   takes: Take[];
   selectedId: string | null;
   onSelect: (id: string) => void;
@@ -19,11 +22,12 @@ export function TakeList({
   return (
     <ul className="mc-takes">
       {takes.map((take) => (
-        <li key={take.id}>
+        <li key={take.id} data-explorer-path={workspaceAbsolute(workspaceRoot, `${WORKSPACE_PATHS.mocap}/${take.id}`)}>
           <button
             type="button"
             className={`mc-take${take.id === selectedId ? " is-selected" : ""}`}
             onClick={() => onSelect(take.id)}
+            aria-current={take.id === selectedId ? "true" : undefined}
           >
             <span className="mc-take__name">{take.name}</span>
             <span className="mc-take__meta">
@@ -42,12 +46,14 @@ export function TakeList({
 export function CapturePanel({
   workspaceRoot,
   take,
+  pending,
   onStart,
   onCancel,
   onRoi
 }: {
   workspaceRoot: string;
   take: Take;
+  pending: boolean;
   onStart: () => void;
   onCancel: () => void;
   onRoi: (roi: [number, number, number, number] | null) => void;
@@ -65,7 +71,7 @@ export function CapturePanel({
             ? ` · view ${capture.viewIndex}/${capture.viewCount} (${capture.view})`
             : ""}
         </div>
-        <div className="mc-progress">
+        <div className="mc-progress" role="progressbar" aria-label="Capture progress" aria-valuenow={percent}>
           <div className="mc-progress__bar" style={{ width: `${percent}%` }} />
         </div>
         <div className="mc-capture__numbers">
@@ -82,7 +88,7 @@ export function CapturePanel({
               : "Estimating time left"}
           </span>
         </div>
-        <button type="button" onClick={onCancel} disabled={capture.status === "cancelling"}>
+        <button type="button" onClick={onCancel} disabled={pending || capture.status === "cancelling"}>
           Cancel capture
         </button>
       </div>
@@ -94,7 +100,7 @@ export function CapturePanel({
         <dt>Video</dt>
         <dd>
           {take.sources.map((source) => (
-            <div key={source.id}>
+            <div key={source.id} data-explorer-path={workspaceAbsolute(workspaceRoot, source.video)}>
               {source.video}
               {source.yaw !== undefined ? ` · ${source.yaw}°` : ""}
             </div>
@@ -103,8 +109,24 @@ export function CapturePanel({
         <dt>Options</dt>
         <dd>
           Expert interval {take.options.expertInterval} · {take.options.upscale ? "AI upscale" : "No upscale"}{" "}
-          · {take.options.vlm ? "Visual correction" : "No visual correction"}
-          {take.options.characterProfile ? " · Character preset" : ""}
+          · {take.options.vlm ? (
+            <span
+              title={take.options.appearanceReference ?? undefined}
+              data-explorer-path={take.options.appearanceReference
+                ? workspaceAbsolute(workspaceRoot, take.options.appearanceReference)
+                : undefined}
+            >
+              Visual correction
+            </span>
+          ) : "No visual correction"}
+          {take.options.characterProfile ? (
+            <span
+              title={take.options.characterProfile}
+              data-explorer-path={workspaceAbsolute(workspaceRoot, take.options.characterProfile)}
+            >
+              {" · Character preset"}
+            </span>
+          ) : null}
         </dd>
       </dl>
       {take.mode === "single" ? (
@@ -112,7 +134,7 @@ export function CapturePanel({
           workspaceRoot={workspaceRoot}
           video={take.sources[0].video}
           roi={take.options.roi}
-          disabled={false}
+          disabled={pending}
           onChange={onRoi}
         />
       ) : null}
@@ -123,7 +145,7 @@ export function CapturePanel({
       {capture.status === "interrupted" ? (
         <p className="mc-muted">The app closed during the last capture</p>
       ) : null}
-      <button type="button" className="mc-primary" onClick={onStart}>
+      <button type="button" className="mc-primary" disabled={pending} onClick={onStart}>
         {capture.status === "new" ? "Start capture" : "Capture again"}
       </button>
     </div>
@@ -185,8 +207,9 @@ export function ExportPanel({
   const { showToast } = useToast();
   const [unit, setUnit] = useState<"centimeters" | "meters">("centimeters");
   const [busy, setBusy] = useState(false);
+  const [outputs, setOutputs] = useState<Partial<Record<"bvh" | "vrma", { takeId: string; path: string }>>>({});
 
-  async function run(format: ExportRequest["format"]) {
+  async function run(format: Exclude<ExportRequest["format"], "blender">) {
     setBusy(true);
     try {
       const result = await mocapApi.export(workspaceRoot, take.id, {
@@ -194,7 +217,9 @@ export function ExportPanel({
         unit,
         range: range ? [range.first, range.last] : null
       });
-      showToast(`Exported ${result.relativePath}`, { variant: "success" });
+      const path = workspaceAbsolute(workspaceRoot, result.path);
+      setOutputs((previous) => ({ ...previous, [format]: { takeId: take.id, path } }));
+      showToast(`Exported ${result.relativePath}`, { variant: "success", explorerPath: path });
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
     } finally {
@@ -210,10 +235,20 @@ export function ExportPanel({
           <option value="centimeters">Centimeters</option>
           <option value="meters">Meters</option>
         </select>
-        <button type="button" disabled={busy} onClick={() => void run("bvh")}>
+        <button
+          type="button"
+          disabled={busy}
+          data-explorer-path={outputs.bvh?.takeId === take.id ? outputs.bvh.path : undefined}
+          onClick={() => void run("bvh")}
+        >
           Export BVH
         </button>
-        <button type="button" disabled={busy} onClick={() => void run("vrma")}>
+        <button
+          type="button"
+          disabled={busy}
+          data-explorer-path={outputs.vrma?.takeId === take.id ? outputs.vrma.path : undefined}
+          onClick={() => void run("vrma")}
+        >
           Export VRMA
         </button>
       </div>
@@ -253,13 +288,13 @@ export function EnvironmentPanel({
 
   return (
     <div className="mc-env">
-      <div className="mc-env__row">
+      <div className="mc-env__row" data-explorer-path={status.engine.built ? status.engine.path : undefined}>
         <span className={`ui-dot ${status.engine.built ? "ui-dot--ok" : "ui-dot--danger"}`} />
         {status.engine.built
           ? `Capture engine ${status.engine.version ?? ""}`
           : "Capture engine not built: run update.bat (needs Visual Studio C++ tools)"}
       </div>
-      <div className="mc-env__row">
+      <div className="mc-env__row" data-explorer-path={status.environment.present ? status.environment.path : undefined}>
         <span
           className={`ui-dot ${status.pose?.ready ? "ui-dot--ok" : status.environment.present ? "ui-dot--warn" : "ui-dot--danger"}`}
         />

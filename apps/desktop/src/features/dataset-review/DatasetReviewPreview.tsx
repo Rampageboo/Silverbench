@@ -1,3 +1,4 @@
+import { workspaceAbsolute } from "../../workspace/layout";
 import { useEffect, useRef, useState } from "react";
 import type { LabelBox } from "../../api";
 import { errMessage } from "../../lib/errors";
@@ -67,6 +68,7 @@ export function DatasetReviewPreview({
     };
   }, [boxes, datasetRoot, pair]);
 
+  const revealPath = datasetRoot && pair ? workspaceAbsolute(datasetRoot, pair.imagePath) : undefined;
   return (
     <section className="panel preview-panel">
       <div className="panel-header">
@@ -77,7 +79,7 @@ export function DatasetReviewPreview({
       </div>
       <div className="panel-body viewer preview-viewer">
         {error ? <div className="error-banner">{error}</div> : null}
-        <div className="canvas-wrap" id="dropZone" ref={wrapRef}>
+        <div className="canvas-wrap" id="dropZone" ref={wrapRef} data-explorer-path={revealPath}>
           <canvas className="preview-canvas" ref={canvasRef} />
         </div>
         <div className="row" style={{ marginTop: 8 }}>
@@ -88,7 +90,7 @@ export function DatasetReviewPreview({
             Next (D)
           </button>
         </div>
-        <div className="hint">{pair ? pair.imagePath : "No image selected."}</div>
+        <div className="hint" data-explorer-path={revealPath}>{pair ? pair.imagePath : "No image selected."}</div>
       </div>
     </section>
   );

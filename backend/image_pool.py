@@ -9,6 +9,7 @@ seen; that list lives in ``.rwb/cache/scan.json`` (deleting it only resets the
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,9 +44,18 @@ def _write_seen(layout: WorkspaceLayout, filenames: list[str]) -> str:
 
 
 def list_media_images(layout: WorkspaceLayout) -> list[str]:
-    if not layout.media.is_dir():
+    try:
+        entries = os.scandir(layout.media)
+    except (FileNotFoundError, NotADirectoryError):
         return []
-    return [p.name for p in sorted(layout.media.iterdir()) if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS]
+    with entries:
+        names = [
+            entry.name
+            for entry in entries
+            if os.path.splitext(entry.name)[1].lower() in IMAGE_EXTENSIONS and entry.is_file()
+        ]
+    # Retain pathlib's platform-specific ordering for a single directory.
+    return sorted(names, key=os.path.normcase)
 
 
 def used_images(layout: WorkspaceLayout) -> set[str]:

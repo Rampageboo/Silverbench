@@ -24,6 +24,14 @@ def _normalize_path(path: Path | str) -> Path:
         return Path(text)
 
 
+def child_inside_authorized_root(root: Path, relative_path: str) -> Path:
+    """Resolve a child of an already authorized root (also catches symlink escapes)."""
+    target = (root / relative_path).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"Path escapes dataset root: {relative_path}")
+    return target
+
+
 class PathAccess:
     """Tracks local filesystem paths selected during the current app session."""
 
@@ -68,8 +76,4 @@ class PathAccess:
         return resolved
 
     def safe_child_path(self, root: Path | str, relative_path: str) -> Path:
-        root_path = self.require_path(root)
-        target = (root_path / relative_path).resolve()
-        if target != root_path and root_path not in target.parents:
-            raise ValueError(f"Path escapes dataset root: {relative_path}")
-        return target
+        return child_inside_authorized_root(self.require_path(root), relative_path)
