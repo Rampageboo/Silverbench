@@ -27,10 +27,10 @@ export async function chooseDirectory(title = "Choose Folder"): Promise<string> 
   }
 }
 
-export async function chooseFile(title = "Choose File", filters: FileFilter[] = []): Promise<string> {
+export async function chooseFile(title = "Choose File", filters: FileFilter[] = [], defaultPath?: string): Promise<string> {
   if (inTauri()) {
     try {
-      const selected = await open({ title, directory: false, multiple: false, filters });
+      const selected = await open({ title, directory: false, multiple: false, filters, defaultPath });
       return typeof selected === "string" ? selected : "";
     } catch {
       return "";
@@ -38,7 +38,7 @@ export async function chooseFile(title = "Choose File", filters: FileFilter[] = 
   }
   try {
     const patterns = filters.map((filter) => [filter.name, filter.extensions.map((ext) => `*.${ext}`).join(" ")]);
-    const value = await callJson<string>("chooseFile", [title, JSON.stringify(patterns)]);
+    const value = await callJson<string>("chooseFile", [title, JSON.stringify(patterns), ...(defaultPath ? [defaultPath] : [])]);
     return typeof value === "string" ? value : "";
   } catch {
     return "";

@@ -180,14 +180,14 @@ def choose_image_files(title: str) -> list[Path]:
     return _run_topmost_dialog(choose)
 
 
-def choose_file(title: str, filters: list[tuple[str, str]] | None = None) -> str:
+def choose_file(title: str, filters: list[tuple[str, str]] | None = None, initial: str | None = None) -> str:
     """One file of any kind. ``filters`` are (label, "*.ext *.ext") pairs; "All Files" is always offered."""
     from tkinter import filedialog
 
     filetypes = [*(filters or []), ("All Files", "*.*")]
 
     def choose(root: Any) -> str:
-        path = filedialog.askopenfilename(title=title, parent=root, filetypes=filetypes)
+        path = filedialog.askopenfilename(title=title, parent=root, filetypes=filetypes, initialdir=initial)
         return str(Path(path)) if path else ""
 
     return _run_topmost_dialog(choose)

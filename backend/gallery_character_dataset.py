@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -13,6 +12,7 @@ from uuid import uuid4
 
 from backend import gallery_character_render as renderer
 from backend.gallery_library import GalleryError, GalleryLibrary, TRAINING_RENDER_SOURCE, _digest
+from backend.gallery_lora_folders import folders
 
 
 MARKER = ".silverbench-dataset.json"
@@ -27,21 +27,26 @@ def absolute(value, label):
 
 
 def shared_render_root():
-    configured = os.environ.get("YWB_GALLERY_RENDER_ROOT")
-    if configured:
-        return absolute(configured, "shared render root")
-    return None
+    configured = folders()["renders"]
+    return absolute(configured, "shared render root") if configured else None
+
+
+def role_and_form(model):
+    role = model.stem
+    prefix = model.parent.parent.name
+    form = ""
+    if prefix and role.startswith(prefix + "-"):
+        role, form = prefix, role[len(prefix) + 1:] + "-"
+    if role in ("", ".", "..") or role.rstrip(" .") != role:
+        raise GalleryError("Choose a Blender model with a valid character name.")
+    return role, form
 
 
 def default_render_output(model):
     root = shared_render_root()
     if root is None:
         return None
-    role = model.stem
-    prefix = model.parent.parent.name
-    form = ""
-    if prefix and role.startswith(prefix + "-"):
-        role, form = prefix, role[len(prefix) + 1:] + "-"
+    role, form = role_and_form(model)
     batch = f"{form}{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
     return root / role / batch
 

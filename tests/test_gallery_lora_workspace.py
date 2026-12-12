@@ -6,6 +6,8 @@ import pytest
 from PIL import Image
 
 from backend import gallery_lora_workspace as workspace
+from backend.gallery_lora_folders import save_folders
+from backend.gallery_training_models import add_training_model, training_models
 from backend.gallery_character_dataset import default_render_output
 from backend.gallery_library import GalleryError, GalleryLibrary, TRAINING_RENDER_SOURCE
 
@@ -68,7 +70,31 @@ def test_export_and_verify_handoff_on_assigned_training_machine(pilot, tmp_path,
         assert handoff["dataset"] == f"datasets/v001/{fmt}"
         assert handoff["files"]["shot.png"] == digest
         assert (pilot / handoff["dataset"] / ("shot" + ext)).is_file()
+    monkeypatch.setenv("RWB_APP_DATA", str(tmp_path / "preferences"))
+    albums = tmp_path / "albums"
+    albums.mkdir()
+    models = tmp_path / "loras"
+    models.mkdir()
+    save_folders({"models": str(tmp_path / "ref"), "renders": str(albums), "loras": str(models)})
+    checkpoint = tmp_path / "version-2.safetensors"
+    checkpoint.touch()
+    custom = add_training_model({"name": "NoobAI V2", "format": "noobai", "path": str(checkpoint)})
+    assert training_models()[custom["id"]] == custom
+    with pytest.raises(GalleryError, match="同名"):
+        add_training_model({"name": "noobai v2", "format": "anima"})
+    payload = {"workspaceFolder": str(pilot), "ids": [digest], "trainingModelId": custom["id"]}
+    with pytest.raises(GalleryError, match="不匹配"):
+        workspace.export_workspace(lib, {**payload, "format": "anima"})
+    result = workspace.export_workspace(lib, {**payload, "format": "noobai"})
+    handoff = json.loads(Path(result["handoff"]).read_text(encoding="utf-8"))
+    assert handoff["trainingModel"] == custom
+    assert (pilot / handoff["dataset"] / "shot.txt").is_file()
+    assert handoff["dataset"] != "datasets/v001/noobai"
     machine.update(id="4090", gpu="GeForce RTX 4090")
+    received = workspace.prepare_training(str(pilot), "noobai", training_model_id=custom["id"])
+    assert received["trainingModel"] == custom
+    assert Path(received["weightsDirectory"]) == pilot / "loras" / custom["id"] / "v001"
+    assert (pilot / "datasets/v001/noobai/shot.txt").is_file()
     prepared = workspace.prepare_training(str(pilot), "anima")
     assert Path(prepared["datasetConfig"]).is_file() and prepared["count"] == 1
     assert prepared["weightsDirectory"] == str(pilot / "loras/anima/v001")

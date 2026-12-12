@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { PathField } from "../../components/PathField";
+import { chooseFile } from "../../lib/tauri";
 import { Dialog } from "./GalleryDialogs";
-import { galleryApi, type LoraWorkspace, type WorkspaceFormat } from "./galleryApi";
+import { galleryApi, type LoraWorkspace, type WorkspaceFormat, type TrainingModel } from "./galleryApi";
 import { errorText } from "./useGallery";
 
 const PATH_LABELS = { renders: "渲染", archives: "封存", datasets: "训练集", loras: "LoRA 权重" };
@@ -20,7 +21,7 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [custom, setCustom] = useState<LoraWorkspace["assignment"]>();
-  const [prepared, setPrepared] = useState<{ datasetConfig: string; weightsDirectory: string; count: number; format: WorkspaceFormat }>();
+  const [prepared, setPrepared] = useState<{ datasetConfig: string; weightsDirectory: string; count: number; format: WorkspaceFormat; trainingModel: TrainingModel }>();
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -31,6 +32,7 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
   }
 
   function load(next: LoraWorkspace) {
+    setFolder(next.folder);
     setWorkspace(next);
     setCustom(undefined);
     setDraft(next.document);
@@ -53,6 +55,11 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
         {changed ? "保存并使用" : "使用此工作区"}
       </button>
     </>}>
+      <button type="button" className="ui-btn--solid" disabled={busy || changed} onClick={() => void run(async () => {
+        const folders = await galleryApi.loraFolders();
+        const model = await chooseFile("选择角色 Blender 文件", [{ name: "Blender", extensions: ["blend"] }], folders.models);
+        if (model) load(await galleryApi.workspaceFromModel(model));
+      })}>选择 .blend 新建或打开工作区…</button>
       <PathField label="工作区文件夹" value={folder} disabled={busy} onChange={(value) => { setFolder(value); setWorkspace(undefined); setDraft(undefined); setPrepared(undefined); }} />
       <button type="button" disabled={busy || !folder.trim()} onClick={() => void run(async () => load(await galleryApi.openLoraWorkspace(folder.trim())))}>
         打开 workspace.json
@@ -65,10 +72,19 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
             <label className="ui-field"><span className="ui-field__label">数据集版本</span>
               <input value={draft.version} onChange={(event) => setDraft({ ...draft, version: event.target.value })} />
             </label>
-            <label className="ui-field"><span className="ui-field__label">小样动作数</span>
-              <input type="number" min={1} max={30} value={draft.sampleActions}
-                onChange={(event) => setDraft({ ...draft, sampleActions: Number(event.target.value) })} />
+            <label className="ui-field"><span className="ui-field__label">动作范围</span>
+              <select value={draft.sampleActions === null ? "all" : "sample"}
+                onChange={(event) => setDraft({ ...draft, sampleActions: event.target.value === "all" ? null : 2 })}>
+                <option value="sample">小样</option>
+                <option value="all">全部动作</option>
+              </select>
             </label>
+            {draft.sampleActions !== null ? (
+              <label className="ui-field"><span className="ui-field__label">小样动作数</span>
+                <input type="number" min={1} max={30} value={draft.sampleActions}
+                  onChange={(event) => setDraft({ ...draft, sampleActions: Number(event.target.value) })} />
+              </label>
+            ) : null}
             <label className="ui-field"><span className="ui-field__label">机器分工</span>
               <select value={custom ? "" : draft.profile} onChange={(event) => {
                 if (!event.target.value) setCustom(draft.profiles[draft.profile]);
@@ -125,21 +141,23 @@ export function LoraWorkspaceDialog({ selected, onUse, onImport, onClose }: {
                 onUse(await galleryApi.useLoraWorkspace(workspace.folder));
               })}>打开本版渲染图集</button>
           ) : null}
-          {!changed ? (["noobai", "anima"] as const).map((format) => (
-            <div key={format} className="lora-review__model">
-              <strong>{LABELS[format]} · {workspace.status.exported[format] ? "训练集已交接" : "待导出"}</strong>
-              <p data-explorer-path={workspace.resolved.datasets[format]}>{workspace.resolved.datasets[format]}</p>
-              {workspace.status.exported[format] ? <button type="button" disabled={busy || workspace.machine.id !== workspace.assignment.train}
+          {!changed ? workspace.trainingModels.map((model) => (
+            <div key={model.id} className="lora-review__model">
+              <strong>{model.name} · {workspace.status.exported[model.id] ? "训练集已交接" : "待导出"}</strong>
+              {model.path ? <p data-explorer-path={model.path}>底模 <code>{model.path}</code></p> : null}
+              <p data-explorer-path={workspace.resolved.datasets[model.id]}>{LABELS[model.format]} 训练集 <code>{workspace.resolved.datasets[model.id]}</code></p>
+              <p data-explorer-path={workspace.resolved.loras[model.id]}>权重目录 <code>{workspace.resolved.loras[model.id]}</code></p>
+              {workspace.status.exported[model.id] ? <button type="button" disabled={busy || workspace.machine.id !== workspace.assignment.train}
                 onClick={() => void run(async () => {
                   setPrepared(undefined);
-                  setPrepared(await galleryApi.prepareLoraWorkspaceTraining(workspace.folder, format, workspace.revision));
+                  setPrepared(await galleryApi.prepareLoraWorkspaceTraining(workspace.folder, model, workspace.revision));
                 })}>
                 校验并接收训练集
               </button> : null}
             </div>
           )) : null}
           {!changed && prepared ? <div role="status">
-            <p>{LABELS[prepared.format]} · {prepared.count} 张校验通过</p>
+            <p>{prepared.trainingModel.name} · {prepared.count} 张校验通过</p>
             <p data-explorer-path={prepared.datasetConfig}>本机训练配置 <code>{prepared.datasetConfig}</code></p>
             <p data-explorer-path={prepared.weightsDirectory}>权重输出目录 <code>{prepared.weightsDirectory}</code></p>
           </div> : null}

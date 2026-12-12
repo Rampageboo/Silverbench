@@ -4,7 +4,7 @@ import type { Predictions, UiOrchestrationDoc } from "./features/ui-orchestrator
 import type { UiOrchestrationDocV2 } from "./features/ui-orchestrator/schemaV2";
 
 export const API_BASE_URL = backendBaseUrl();
-export const REQUIRED_API_SCHEMA_VERSION = 42;
+export const REQUIRED_API_SCHEMA_VERSION = 43;
 
 export type BackendMethod =
   | "readLabelFile"

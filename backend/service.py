@@ -71,7 +71,7 @@ class BackendService:
         app_settings_dir: Path | None = None,
         legacy_settings_dir: Path | None = None,
         choose_directory: Callable[[str], str] | None = None,
-        choose_file: Callable[[str, list[tuple[str, str]]], str] | None = None,
+        choose_file: Callable[..., str] | None = None,
         choose_image_file: Callable[[str], str] | None = None,
         choose_image_files: Callable[[str], list[Path]] | None = None,
         choose_media_files: Callable[[str], list[Path]] | None = None,
@@ -242,7 +242,10 @@ class BackendService:
                 raise ValueError("chooseFile filters must be [[label, patterns], ...].")
             if not self.choose_file:
                 raise RuntimeError("File picker is not available in this backend.")
-            path = self.choose_file(str(args[0]) if args else "Choose File", [(str(a), str(b)) for a, b in filters])
+            title = str(args[0]) if args else "Choose File"
+            patterns = [(str(a), str(b)) for a, b in filters]
+            initial = str(args[2]) if len(args) > 2 and args[2] else None
+            path = self.choose_file(title, patterns, initial) if initial else self.choose_file(title, patterns)
             if path:
                 self.path_access.remember_parent(path)
             return path

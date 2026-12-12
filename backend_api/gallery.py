@@ -207,6 +207,36 @@ def start_character_dataset(payload: dict = Body(...)) -> dict:
     return _call(start, get_library(), payload)
 
 
+@router.get("/lora-training-models")
+def lora_training_models() -> list:
+    from backend.gallery_training_models import training_models
+    return list(_call(training_models).values())
+
+
+@router.post("/lora-training-models")
+def add_lora_training_model(payload: dict = Body(...)) -> dict:
+    from backend.gallery_training_models import add_training_model
+    return _call(add_training_model, payload)
+
+
+@router.get("/lora-folders")
+def lora_folders() -> dict:
+    from backend.gallery_lora_folders import folders
+    return _call(folders)
+
+
+@router.post("/lora-folders")
+def save_lora_folders(payload: dict = Body(...)) -> dict:
+    from backend.gallery_lora_folders import save_folders
+    return _call(save_folders, payload)
+
+
+@router.post("/lora-workspace/from-model")
+def workspace_from_model(payload: dict = Body(...)) -> dict:
+    from backend.gallery_lora_workspace import workspace_for_model
+    return _call(workspace_for_model, payload.get("blend"))
+
+
 @router.post("/lora-workspace/open")
 def open_lora_workspace(payload: dict = Body(...)) -> dict:
     from backend.gallery_lora_workspace import inspect_workspace
@@ -232,7 +262,8 @@ def use_lora_workspace(payload: dict = Body(...)) -> dict:
 def prepare_lora_workspace_training(payload: dict = Body(...)) -> dict:
     from backend.gallery_lora_workspace import prepare_training
 
-    return _call(prepare_training, payload.get("folder"), payload.get("format"), payload.get("revision"))
+    return _call(prepare_training, payload.get("folder"), payload.get("format"), payload.get("revision"),
+                 payload.get("trainingModelId"))
 
 
 @router.post("/character-datasets/archive")

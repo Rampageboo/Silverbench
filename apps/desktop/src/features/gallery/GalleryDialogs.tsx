@@ -9,6 +9,7 @@ import {
   type GalleryExportResult,
   type GallerySummary,
   type LoraWorkspace,
+  type TrainingModel,
   type PromptOptions
 } from "./galleryApi";
 import {
@@ -611,6 +612,7 @@ export function ExportDialog({
   options,
   split,
   workspace,
+  trainingModel,
   onClose
 }: {
   ids: string[];
@@ -618,11 +620,14 @@ export function ExportDialog({
   options: PromptOptions;
   split?: { validationFraction: number; splitSeed: string };
   workspace?: LoraWorkspace;
+  trainingModel?: TrainingModel;
   onClose: () => void;
 }) {
-  const [destination, setDestination] = useState(workspace?.resolved.datasets.anima ?? "");
-  const [format, setFormat] = useState<"noobai" | "anima">("anima");
-  const [extension, setExtension] = useState<".txt" | ".atxt">(".atxt");
+  const initialFormat = trainingModel?.format ?? "anima";
+  const target = trainingModel?.id ?? initialFormat;
+  const [destination, setDestination] = useState(workspace?.resolved.datasets[target] ?? "");
+  const [format, setFormat] = useState<"noobai" | "anima">(initialFormat);
+  const [extension, setExtension] = useState<".txt" | ".atxt">(initialFormat === "anima" ? ".atxt" : ".txt");
   const [artifact, setArtifact] = useState<NonNullable<GalleryExportRequest["artifact"]>>(
     mode === "train" ? "dataset" : "all"
   );
@@ -640,6 +645,7 @@ export function ExportDialog({
           ...options,
           workspaceFolder: workspace?.folder,
           workspaceRevision: workspace?.revision,
+          trainingModelId: trainingModel?.id,
           ...(mode === "train" && copyImages && (artifact === "dataset" || artifact === "all") ? split : undefined),
           ids,
           destination: destination.trim(),
@@ -733,7 +739,14 @@ export function ExportDialog({
           ? `空目录 · 验证集 ${Math.round(split.validationFraction * 100)}% · 种子 ${split.splitSeed}`
           : "Must be an empty folder (dataset.toml is written)") : undefined}
       />
-      <div className="ui-field-row">
+      {trainingModel ? (
+        <div className="ui-field">
+          <strong>训练模型 · {trainingModel.name}</strong>
+          <span>{format === "anima" ? "Anima" : "NoobAI"} · {extension}</span>
+          {trainingModel.path ? <code data-explorer-path={trainingModel.path}>{trainingModel.path}</code> : null}
+          {workspace ? <span data-explorer-path={workspace.resolved.loras[target]}>权重目录 · {workspace.resolved.loras[target]}</span> : null}
+        </div>
+      ) : <div className="ui-field-row">
         <div className="ui-field">
           <span className="ui-field__label">Format</span>
           <div className="ui-seg">
@@ -761,7 +774,7 @@ export function ExportDialog({
             ))}
           </div>
         </div>
-      </div>
+      </div>}
       <div className="ui-field">
         <span className="ui-field__label">Output</span>
         <div className="ui-seg gal-seg-wrap">

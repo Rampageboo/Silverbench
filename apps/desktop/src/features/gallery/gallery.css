@@ -93,6 +93,17 @@
 
   /* ── Top bar ────────────────────────────────────────────────────────────── */
 
+  .gal-training-model {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .gal-training-model select {
+    max-width: 200px;
+  }
+
   .gal-bar {
     display: flex;
     flex-wrap: wrap;

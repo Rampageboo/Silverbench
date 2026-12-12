@@ -24,6 +24,7 @@ import {
   type GalleryJob,
   type PromptOptions,
   type TrainingSplitOptions,
+  type TrainingModel,
   type LoraWorkspace
 } from "./galleryApi";
 import {
@@ -42,6 +43,8 @@ import { GalleryDetail, type DetailSection } from "./GalleryDetail";
 import { LoraReviewPanel, REVIEW_LABELS, type ReviewSection } from "./LoraReviewPanel";
 import { TrainingPreflightDialog } from "./TrainingPreflightDialog";
 import { LoraWorkspaceDialog } from "./LoraWorkspaceDialog";
+import { LoraFoldersDialog } from "./LoraFoldersDialog";
+import { TrainingModelDialog } from "./TrainingModelDialog";
 import { GRID_GAP, GRID_PADDING, GalleryGrid } from "./GalleryGrid";
 import { GalleryNav, type GalleryFilters } from "./GalleryNav";
 import {
@@ -96,6 +99,8 @@ type DialogState =
   | { kind: "archive"; operation: ArchiveOperation }
   | { kind: "training-preflight" }
   | { kind: "lora-workspace" }
+  | { kind: "lora-folders" }
+  | { kind: "training-model" }
   | { kind: "batch" }
   | { kind: "summary"; ids: string[]; options: PromptOptions }
   | { kind: "export"; ids: string[]; options: PromptOptions }
@@ -120,6 +125,42 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
   const [previewCollapsed, setPreviewCollapsed] = useState(false);
   const [trainingSplit, setTrainingSplit] = useState<TrainingSplitOptions>({ validationFraction: 0, splitSeed: "silverbench" });
   const [loraWorkspace, setLoraWorkspace] = useState<LoraWorkspace>();
+  const [models, setModels] = useState<TrainingModel[]>([]);
+  const [modelId, setModelId] = useState(() => {
+    try { return window.localStorage.getItem("silverbench.trainingModel") ?? "anima"; }
+    catch { return "anima"; }
+  });
+  const [modelRevision, setModelRevision] = useState(0);
+  const trainingModel = models.find((model) => model.id === modelId) ?? models[0];
+
+  function selectTrainingModel(model: TrainingModel) {
+    setModelId(model.id);
+    setDetailFormat(model.format);
+    try { window.localStorage.setItem("silverbench.trainingModel", model.id); }
+    catch { showToast("本次已选用，无法在本机记住选择。"); }
+  }
+
+  useEffect(() => {
+    if (!active || loraStage !== "lora-train") return;
+    const controller = new AbortController();
+    const folder = loraWorkspace?.folder;
+    const load = folder
+      ? galleryApi.openLoraWorkspace(folder, controller.signal).then((current) => {
+          if (!controller.signal.aborted) setLoraWorkspace(current);
+          return current.trainingModels;
+        })
+      : galleryApi.trainingModels(controller.signal);
+    load.then((result) => {
+      if (!controller.signal.aborted) setModels(result);
+    }).catch((error) => {
+      if (!controller.signal.aborted) showToast(errorText(error), { variant: "error" });
+    });
+    return () => controller.abort();
+  }, [active, loraStage, modelRevision, loraWorkspace?.folder, showToast]);
+
+  useEffect(() => {
+    if (loraStage === "lora-train" && trainingModel) setDetailFormat(trainingModel.format);
+  }, [loraStage, trainingModel]);
   const showReviewEvidence = reviewDesk && !editingReviewCaption;
   const initialTrainingRoot = useRef(false);
   const statusState = useGalleryStatus(active);
@@ -742,6 +783,11 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
         {loraStage ? <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "lora-workspace" })}>
           {loraWorkspace ? `${loraWorkspace.document.name} · ${loraWorkspace.document.version}` : "NAS 工作区"}
         </button> : null}
+        {loraStage ? (
+          <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "lora-folders" })}>
+            <IconSliders size={14} /> LoRA 设置
+          </button>
+        ) : null}
         <span className="gal-bar__count">{status.total} images</span>
         <div className="gal-search">
           <IconSearch size={14} />
@@ -827,6 +873,21 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
             恢复数据集
           </button>
         ) : null}
+        {loraStage === "lora-train" ? <>
+          <label className="gal-training-model">
+            训练模型
+            <select value={trainingModel?.id ?? ""} aria-label="训练模型" title={trainingModel?.path || trainingModel?.name}
+              onChange={(event) => {
+                const picked = models.find((model) => model.id === event.target.value);
+                if (picked) selectTrainingModel(picked);
+              }}>
+              {models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+            </select>
+          </label>
+          <button type="button" className="ui-btn--sm" onClick={() => setDialog({ kind: "training-model" })}>
+            添加训练模型
+          </button>
+        </> : null}
         {loraStage === "lora-train" ? (
           <button type="button" className="ui-btn--sm" disabled={Boolean(selecting) || (!selectionRootId && !selected.size)}
             onClick={() => setDialog({ kind: "training-preflight" })}>训练前检查</button>
@@ -924,6 +985,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
               {!loraStage || loraStage === "lora-train" ? <button
                 type="button"
                 className="ui-btn--sm primary"
+                disabled={loraStage === "lora-train" && (!trainingModel || Boolean(loraWorkspace && !loraWorkspace.resolved.datasets[trainingModel.id]))}
                 onClick={() => setDialog({ kind: "export", ids: selectedIds, options: promptOptions })}
               >
                 <IconDownload size={14} /> {loraStage ? "导出训练集…" : "Export…"}
@@ -1048,10 +1110,26 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
           }}
         />
       ) : null}
+      {dialog?.kind === "training-model" ? (
+        <TrainingModelDialog onClose={() => setDialog(null)} onAdded={(model) => {
+          setModels((previous) => [...previous.filter((item) => item.id !== model.id), model]);
+          selectTrainingModel(model);
+          setModelRevision((revision) => revision + 1);
+          setDialog(null);
+        }} />
+      ) : null}
+      {dialog?.kind === "lora-folders" ? (
+        <LoraFoldersDialog onClose={() => setDialog(null)} onSaved={() => {
+          setModelRevision((revision) => revision + 1);
+          showToast("LoRA 目录已保存");
+          setDialog(null);
+        }} />
+      ) : null}
       {dialog?.kind === "lora-workspace" ? (
         <LoraWorkspaceDialog selected={loraWorkspace}
           onUse={(workspace) => {
             setLoraWorkspace(workspace);
+            setModels(workspace.trainingModels);
             try { window.localStorage.setItem("silverbench.loraWorkspace", workspace.folder); }
             catch { showToast("工作区已打开，本机无法保存最近使用的路径。"); }
             setDialog(null);
@@ -1111,6 +1189,7 @@ export function GalleryPage({ active = true, onReady, mode: moduleMode, loraStag
           mode={mode}
           options={dialog.options}
           split={trainingSplit}
+          trainingModel={loraStage === "lora-train" ? trainingModel : undefined}
           workspace={loraWorkspace}
           onClose={() => setDialog(null)}
         />

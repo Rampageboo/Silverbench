@@ -335,14 +335,17 @@ export type GalleryExportRequest = PromptOptions & {
   splitSeed?: string;
   workspaceFolder?: string;
   workspaceRevision?: string;
+  trainingModelId?: string;
 };
 export type TrainingSplitOptions = { validationFraction: number; splitSeed: string };
 export type WorkspaceFormat = "noobai" | "anima";
+export type TrainingModel = { id: string; name: string; format: WorkspaceFormat; path: string };
+export type LoraFolders = Record<"models" | "renders" | "loras", string>;
 export type LoraWorkspaceDocument = {
   name: string;
   version: string;
   profile: string;
-  sampleActions: number;
+  sampleActions: number | null;
   character: { blend: string; trigger: string; outfitTrigger: string };
   paths: Record<"renders" | "archives" | "datasets" | "loras", string>;
   renderRoot?: string;
@@ -352,9 +355,10 @@ export type LoraWorkspace = {
   folder: string; revision: string; document: LoraWorkspaceDocument;
   machine: { id: string | null; gpu: string };
   assignment: { prepare: string; train: string };
+  trainingModels: TrainingModel[];
   resolved: { roleFolder: string; model: string; render: string; archive: string;
-    datasets: Record<WorkspaceFormat, string>; loras: Record<WorkspaceFormat, string> };
-  status: { rendered: boolean; exported: Record<WorkspaceFormat, boolean> };
+    datasets: Record<string, string>; loras: Record<string, string> };
+  status: { rendered: boolean; exported: Record<string, boolean> };
 };
 export type TrainingPreflightResult = {
   total: number;
@@ -493,14 +497,20 @@ export const galleryApi = {
     galleryRequest<GalleryExportResult>("/export", request, signal),
   trainingPreflight: (request: TrainingSplitOptions & { ids: string[]; rootId?: string; options: PromptOptions }, signal?: AbortSignal) =>
     galleryRequest<TrainingPreflightResult>("/training-preflight", request, signal),
+  trainingModels: (signal?: AbortSignal) => galleryRequest<TrainingModel[]>("/lora-training-models", undefined, signal),
+  addTrainingModel: (model: Omit<TrainingModel, "id">) => galleryRequest<TrainingModel>("/lora-training-models", model),
+  loraFolders: (signal?: AbortSignal) => galleryRequest<LoraFolders>("/lora-folders", undefined, signal),
+  saveLoraFolders: (values: LoraFolders) => galleryRequest<LoraFolders>("/lora-folders", values),
+  workspaceFromModel: (blend: string) => galleryRequest<LoraWorkspace>("/lora-workspace/from-model", { blend }),
   openLoraWorkspace: (folder: string, signal?: AbortSignal) =>
     galleryRequest<LoraWorkspace>("/lora-workspace/open", { folder }, signal),
   useLoraWorkspace: (folder: string) =>
     galleryRequest<LoraWorkspace>("/lora-workspace/use", { folder }),
   saveLoraWorkspace: (folder: string, revision: string, changes: Pick<LoraWorkspaceDocument, "version" | "profile" | "sampleActions" | "character" | "paths" | "renderRoot"> & { assignment?: LoraWorkspace["assignment"] }) =>
     galleryRequest<LoraWorkspace>("/lora-workspace/save", { folder, revision, changes }),
-  prepareLoraWorkspaceTraining: (folder: string, format: WorkspaceFormat, revision: string) =>
-    galleryRequest<{ datasetConfig: string; weightsDirectory: string; count: number; format: WorkspaceFormat }>("/lora-workspace/prepare-training", { folder, format, revision }),
+  prepareLoraWorkspaceTraining: (folder: string, model: TrainingModel, revision: string) =>
+    galleryRequest<{ datasetConfig: string; weightsDirectory: string; count: number; format: WorkspaceFormat; trainingModel: TrainingModel }>(
+      "/lora-workspace/prepare-training", { folder, format: model.format, trainingModelId: model.id, revision }),
   breakdown: (id: string, signal?: AbortSignal) =>
     galleryRequest<GalleryBreakdown>(`${assetPath(id)}/breakdown`, undefined, signal),
   workflow: (id: string, signal?: AbortSignal) =>

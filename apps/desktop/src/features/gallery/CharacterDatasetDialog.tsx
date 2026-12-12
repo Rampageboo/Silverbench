@@ -261,7 +261,7 @@ export function CharacterDatasetDialog({
         </>
       }
     >
-      {workspace ? <p>{workspace.document.name} · {workspace.document.version} · 前 {workspace.document.sampleActions} 个身体动作 · {workspace.assignment.prepare}</p> : null}
+      {workspace ? <p>{workspace.document.name} · {workspace.document.version} · {workspace.document.sampleActions === null ? "全部动作" : "前 " + workspace.document.sampleActions + " 个身体动作"} · {workspace.assignment.prepare}</p> : null}
       <PathField label="角色文件夹" value={paths.roleFolder} onChange={chooseFolder} disabled={locked || Boolean(workspace)} />
       <PathField label="输出文件夹" hint={inspection?.model && !paths.outputFolder.trim() ? "请选择独立的输出目录后再生成训练集。" : undefined} value={paths.outputFolder} disabled={locked || Boolean(workspace)}
         onChange={(outputFolder) => {

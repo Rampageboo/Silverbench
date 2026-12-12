@@ -1405,6 +1405,16 @@ class GalleryLibrary:
                         publish()
                 finally:
                     tagger.close()
+            if roots and not progress["skipped"] and progress["total"] and running():
+                from backend.gallery_lora_review import publish_batch_tags
+
+                progress["model"] = "保存图集标签"
+                publish()
+                manifest = publish_batch_tags(self, roots[0], expected, running)
+                if manifest:
+                    progress["tagManifest"] = str(manifest)
+            if not self._running(job_id):
+                return
             progress["currentPath"] = ""
             self._progress(job_id, progress, "failed" if progress["skipped"] else "completed")
         except TaggingThermalPause as error:

@@ -57,6 +57,11 @@ def settings_for_dataset(settings):
     configured = os.environ.get("YWB_TAGGER_MODELS_ROOT")
     if not configured and root_file.is_file():
         configured = root_file.read_text(encoding="utf-8-sig").strip()
+        if configured and not Path(configured).is_dir():
+            # A moved, explicitly configured models root supersedes stale setup paths.
+            alternate = os.environ.get("YWB_BLENDER_MODELS_ROOT")
+            if alternate and (Path(alternate) / ".taggers").is_dir():
+                configured = str(Path(alternate) / ".taggers")
     models = _default_models_root() if not configured else ""
     taggers = Path(configured or (Path(models) / ".taggers" if models else ".taggers"))
     wd = taggers / "wd-eva02-large-tagger-v3"
